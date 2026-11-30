@@ -42,7 +42,6 @@ use bitcoin_coordinator::{
     types::{AckNews, CoordinatorNews, News, TransactionState},
 };
 use bitcoin_indexer::config::IndexerSettings;
-use bitcoincore_rpc::RpcApi as _;
 use bitvmx_bitcoin_rpc::{
     bitcoin_client::{BitcoinClient, BitcoinClientApi},
     rpc_config::RpcConfig,
@@ -71,7 +70,6 @@ fn test_rpc_connection() {
     let client = BitcoinClient::new_from_config(&testnet_rpc_config())
         .expect("failed to connect to testnet RPC");
     let block_count = client
-        .client
         .get_block_count()
         .expect("failed to get block count");
     info!("Successfully connected to testnet RPC. Current block count: {block_count}");

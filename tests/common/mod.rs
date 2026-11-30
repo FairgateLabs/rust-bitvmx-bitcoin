@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 pub use bitcoin_coordinator::types;
 
-use bitcoin::{Address, Amount, CompressedPublicKey, OutPoint};
+use bitcoin::{Address, Amount, CompressedPublicKey, OutPoint, TxOut};
 use bitcoin_indexer::config::IndexerSettings;
 use bitcoin_coordinator::{
     config::configs::{BitcoinSettings, CoordinatorStorageSettings},
@@ -12,10 +12,6 @@ use bitcoin_coordinator::{
     core::storage::CoordinatorStorage,
     errors::BitcoinCoordinatorError,
     types::{AckNews, News},
-};
-use bitcoincore_rpc::{
-    json::{AddressType::Bech32, CreateRawTransactionInput, SignRawTransactionInput},
-    RpcApi as _,
 };
 use bitvmx_bitcoin_rpc::bitcoin_client::{BitcoinClient, BitcoinClientApi};
 use key_manager::key_type::BitcoinKeyType;
@@ -151,7 +147,6 @@ impl TestSetup {
             .set_mock_time(0)
             .map_err(|e| anyhow::anyhow!("setmocktime failed: {:?}", e))?;
         bitcoin_client
-            .client
             .unlock_unspent_all()
             .map_err(|e| anyhow::anyhow!("lockunspent failed: {:?}", e))?;
 
@@ -159,7 +154,6 @@ impl TestSetup {
         // fee estimate, as on a fresh chain.
         for _ in 0..5 {
             let mempool = bitcoin_client
-                .client
                 .get_raw_mempool()
                 .map_err(|e| anyhow::anyhow!("getrawmempool failed: {:?}", e))?;
             if mempool.is_empty() {
@@ -279,44 +273,33 @@ fn fund_and_lock_utxo(
         .map_err(|e| anyhow::anyhow!("fund_address failed: {:?}", e))?;
     let funding_txid = funding_tx.compute_txid();
     bitcoin_client
-        .client
-        .lock_unspent(&[OutPoint {
+        .lock_unspent(&OutPoint {
             txid: funding_txid,
             vout: funding_vout,
-        }])
+        })
         .map_err(|e| anyhow::anyhow!("lock_unspent failed: {:?}", e))?;
     Ok((funding_txid, funding_vout))
 }
 
 /// A fresh wallet-owned Bech32 address.
 fn fresh_wallet_address(bitcoin_client: &BitcoinClient) -> anyhow::Result<Address> {
-    Ok(bitcoin_client
-        .client
-        .get_new_address(None, Some(Bech32))
-        .map_err(|e| anyhow::anyhow!("get_new_address failed: {:?}", e))?
-        .assume_checked())
+    bitcoin_client
+        .get_wallet_address()
+        .map_err(|e| anyhow::anyhow!("get_new_address failed: {:?}", e))
 }
 
 /// Build, sign, and decode a transaction spending `inputs` to `outputs`, returning it unbroadcast.
 /// `prevouts` supplies prevout info for inputs the wallet can't auto-locate (e.g. spending a parent
-/// that isn't on-chain yet); pass `None` when spending confirmed UTXOs.
+/// that isn't on-chain yet); pass an empty slice when spending confirmed UTXOs.
 fn sign_spend(
     bitcoin_client: &BitcoinClient,
-    inputs: &[CreateRawTransactionInput],
+    inputs: &[OutPoint],
     outputs: &HashMap<String, Amount>,
-    prevouts: Option<&[SignRawTransactionInput]>,
+    prevouts: &[(OutPoint, TxOut)],
 ) -> anyhow::Result<Transaction> {
-    let raw = bitcoin_client
-        .client
-        .create_raw_transaction(inputs, outputs, None, None)
-        .map_err(|e| anyhow::anyhow!("create_raw_transaction failed: {:?}", e))?;
-    let signed = bitcoin_client
-        .client
-        .sign_raw_transaction_with_wallet(&raw, prevouts, None)
-        .map_err(|e| anyhow::anyhow!("sign_raw_transaction_with_wallet failed: {:?}", e))?;
-    anyhow::ensure!(signed.complete, "signing incomplete: {:?}", signed.errors);
-    bitcoin::consensus::Decodable::consensus_decode(&mut &signed.hex[..])
-        .map_err(|e| anyhow::anyhow!("consensus_decode failed: {:?}", e))
+    bitcoin_client
+        .sign_spend(inputs, outputs, prevouts)
+        .map_err(|e| anyhow::anyhow!("sign_spend failed: {:?}", e))
 }
 
 fn create_signed_tx_to_dispatch_internal(
@@ -331,12 +314,11 @@ fn create_signed_tx_to_dispatch_internal(
         format!("{}", recipient),
         Amount::from_sat(fund_amount - fee_amount),
     );
-    let inputs = vec![CreateRawTransactionInput {
+    let inputs = vec![OutPoint {
         txid: funding_txid,
         vout: funding_vout,
-        sequence: None,
     }];
-    sign_spend(bitcoin_client, &inputs, &outputs, None)
+    sign_spend(bitcoin_client, &inputs, &outputs, &[])
 }
 
 /// Creates a funded, signed Bitcoin transaction with 100 000 sats fee, ready for dispatch.
@@ -358,10 +340,9 @@ pub fn create_conflicting_txs(
 ) -> anyhow::Result<(Transaction, Transaction)> {
     // One confirmed UTXO both txs will fight over.
     let (funding_txid, funding_vout) = fund_and_lock_utxo(bitcoin_client, 1_000_000)?;
-    let inputs = vec![CreateRawTransactionInput {
+    let inputs = vec![OutPoint {
         txid: funding_txid,
         vout: funding_vout,
-        sequence: None,
     }];
 
     // Build + sign one spend of the shared UTXO to a fresh wallet address, paying `fee`.
@@ -369,7 +350,7 @@ pub fn create_conflicting_txs(
         let recipient = fresh_wallet_address(bitcoin_client)?;
         let mut outputs = HashMap::new();
         outputs.insert(format!("{}", recipient), Amount::from_sat(1_000_000 - fee));
-        sign_spend(bitcoin_client, &inputs, &outputs, None)
+        sign_spend(bitcoin_client, &inputs, &outputs, &[])
     };
 
     // Different fees → different output amounts → different txids, same input.
@@ -388,7 +369,6 @@ pub fn invalidate_block(
     hash: &bitcoin::BlockHash,
 ) -> anyhow::Result<()> {
     bitcoin_client
-        .client
         .invalidate_block(hash)
         .map_err(|e| anyhow::anyhow!("invalidate_block failed: {:?}", e))
 }
@@ -421,13 +401,12 @@ pub fn create_parent_and_child_signed_txs(
     parent_outputs.insert(format!("{}", parent_dest), Amount::from_sat(1_900_000));
     let parent = sign_spend(
         bitcoin_client,
-        &[CreateRawTransactionInput {
+        &[OutPoint {
             txid: funding_txid,
             vout: funding_vout,
-            sequence: None,
         }],
         &parent_outputs,
-        None,
+        &[],
     )
     .unwrap();
     let parent_txid = parent.compute_txid();
@@ -440,19 +419,18 @@ pub fn create_parent_and_child_signed_txs(
     let parent_out0 = &parent.output[0];
     let child = sign_spend(
         bitcoin_client,
-        &[CreateRawTransactionInput {
+        &[OutPoint {
             txid: parent_txid,
             vout: 0,
-            sequence: None,
         }],
         &child_outputs,
-        Some(&[bitcoincore_rpc::json::SignRawTransactionInput {
-            txid: parent_txid,
-            vout: 0,
-            script_pub_key: parent_out0.script_pubkey.clone(),
-            redeem_script: None,
-            amount: Some(parent_out0.value),
-        }]),
+        &[(
+            OutPoint {
+                txid: parent_txid,
+                vout: 0,
+            },
+            parent_out0.clone(),
+        )],
     )
     .unwrap();
 
@@ -477,13 +455,12 @@ pub fn replace_parent_by_opponent(
     outputs.insert(format!("{}", dest), total_out);
     let conflict = sign_spend(
         bitcoin_client,
-        &[CreateRawTransactionInput {
+        &[OutPoint {
             txid: w.txid,
             vout: w.vout,
-            sequence: None,
         }],
         &outputs,
-        None,
+        &[],
     )?;
     let block_hash = generate_block_with(bitcoin_client, miner, &[&conflict])?;
     Ok(block_hash)
@@ -560,15 +537,14 @@ pub fn create_two_funding_utxos_same_txid(
     // Spend a confirmed wallet UTXO into both coordinator outputs (fee = 100 000 sats).
     let (funding_txid, funding_vout) =
         fund_and_lock_utxo(bitcoin_client, amount_each * 2 + 100_000)?;
-    let inputs = vec![CreateRawTransactionInput {
+    let inputs = vec![OutPoint {
         txid: funding_txid,
         vout: funding_vout,
-        sequence: None,
     }];
     let mut outputs = HashMap::new();
     outputs.insert(format!("{}", addr0), Amount::from_sat(amount_each));
     outputs.insert(format!("{}", addr1), Amount::from_sat(amount_each));
-    let tx = sign_spend(bitcoin_client, &inputs, &outputs, None)?;
+    let tx = sign_spend(bitcoin_client, &inputs, &outputs, &[])?;
     let txid = tx.compute_txid();
 
     // Broadcast and confirm so both outputs are spendable funding UTXOs.
@@ -634,17 +610,16 @@ pub fn create_coordinator_parent_tx_with_fee(
     let (funding_txid, funding_vout) = fund_and_lock_utxo(bitcoin_client, output_sats + fee_sats)?;
 
     // Build, sign, decode: wallet UTXO → coordinator address.
-    let inputs = vec![CreateRawTransactionInput {
+    let inputs = vec![OutPoint {
         txid: funding_txid,
         vout: funding_vout,
-        sequence: None,
     }];
     let mut outputs = HashMap::new();
     outputs.insert(
         format!("{}", coordinator_addr),
         Amount::from_sat(output_sats),
     );
-    let tx = sign_spend(bitcoin_client, &inputs, &outputs, None)?;
+    let tx = sign_spend(bitcoin_client, &inputs, &outputs, &[])?;
 
     let speedup_data = SpeedupData::new(Utxo::new(tx.compute_txid(), 0, output_sats, &out_pub_key));
     Ok((tx, speedup_data))
@@ -732,11 +707,9 @@ pub fn tick_until_all_states(
 /// past the default mempool-expiry window (336 h) and triggering the sweep.
 pub fn expire_mempool(bitcoin_client: &BitcoinClient, address: &Address) -> anyhow::Result<()> {
     let best_hash = bitcoin_client
-        .client
         .get_best_block_hash()
         .map_err(|e| anyhow::anyhow!("get_best_block_hash failed: {:?}", e))?;
     let header = bitcoin_client
-        .client
         .get_block_header_info(&best_hash)
         .map_err(|e| anyhow::anyhow!("get_block_header_info failed: {:?}", e))?;
 
