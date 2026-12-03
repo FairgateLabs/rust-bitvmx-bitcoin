@@ -19,7 +19,6 @@ use bitcoin_coordinator::{
     },
     types::{CoordinatorNews, TransactionState},
 };
-use bitcoincore_rpc::RpcApi as _;
 use bitvmx_bitcoin_rpc::bitcoin_client::BitcoinClientApi;
 use bitvmx_transaction_monitor::config::MonitorSettingsConfig;
 use bitvmx_transaction_monitor::types::MonitorTarget;
@@ -946,8 +945,7 @@ fn test_cpfp_reorg() {
     mine_blocks(&setup.bitcoin_client, 1, &setup.regtest_wallet).unwrap();
     let confirm_block_hash = setup
         .bitcoin_client
-        .client
-        .get_block_hash(height_before + 1)
+        .get_block_id_by_height(&(height_before as u32 + 1))
         .unwrap();
 
     let reached = tick_until_all_states(
@@ -968,7 +966,6 @@ fn test_cpfp_reorg() {
     // Reorg: invalidate the confirming block; txs return to the mempool.
     setup
         .bitcoin_client
-        .client
         .invalidate_block(&confirm_block_hash)
         .unwrap();
 
@@ -1997,30 +1994,19 @@ fn test_parent_failure_cascades_cpfp_via_parents_gate() {
 
     // Build a raw conflict tx spending the same UTXO to a fresh wallet address.
     let conflict_addr = setup.bitcoin_client.init_wallet("test_wallet").unwrap();
-    let conflict_inputs = vec![bitcoincore_rpc::json::CreateRawTransactionInput {
+    let conflict_inputs = vec![bitcoin::OutPoint {
         txid: parent_input.txid,
         vout: parent_input.vout,
-        sequence: None,
     }];
     let mut conflict_outputs = std::collections::HashMap::new();
     conflict_outputs.insert(
         format!("{}", conflict_addr),
         bitcoin::Amount::from_sat(180_000),
     );
-    let raw_tx = setup
+    let conflict_tx = setup
         .bitcoin_client
-        .client
-        .create_raw_transaction(&conflict_inputs, &conflict_outputs, None, None)
-        .expect("create conflict raw tx");
-    let signed = setup
-        .bitcoin_client
-        .client
-        .sign_raw_transaction_with_wallet(&raw_tx, None, None)
+        .sign_spend(&conflict_inputs, &conflict_outputs, &[])
         .expect("sign conflict tx");
-    assert!(signed.complete);
-    let conflict_tx: bitcoin::Transaction =
-        bitcoin::consensus::Decodable::consensus_decode(&mut &signed.hex[..])
-            .expect("decode conflict tx");
 
     setup
         .bitcoin_client
@@ -3478,7 +3464,6 @@ fn test_batch_transiently_missing_parent_kept_then_recovered() {
     // stays dead, but p2's input is free again.
     setup
         .bitcoin_client
-        .client
         .invalidate_block(&p2_kill_block)
         .unwrap();
 
@@ -3650,17 +3635,9 @@ fn test_rbf_fee_rejection_is_retried() {
 
     // Raise CPFP1's modified fee in the node's mempool, so any replacement fails BIP125 rule 3 ("insufficient fee").
     // The coordinator reads fees from its own storage, so the RBF it builds is unchanged.
-    let _: bool = setup
+    setup
         .bitcoin_client
-        .client
-        .call(
-            "prioritisetransaction",
-            &[
-                serde_json::json!(cpfp1_id.to_string()),
-                serde_json::json!(0),
-                serde_json::json!(100_000_000i64),
-            ],
-        )
+        .prioritise_transaction(&cpfp1_id, 100_000_000)
         .unwrap();
 
     // The block makes CPFP1 stale, so this tick builds the RBF.
