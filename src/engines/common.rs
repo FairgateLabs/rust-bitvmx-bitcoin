@@ -324,6 +324,7 @@ impl EngineContext {
     ///   - Dispatch path: the CPFP was built and saved, but the node kept rejecting it until its retries ran out (step 3 of
     ///     `classify_dispatch_error`). The CPFP is already settled Failed, and its parents left PendingSpeedupParents when
     ///     it was built, so nothing points to them anymore.
+    ///
     /// With one parent, that parent is the cause: it leaves PendingSpeedupParents and a `SpeedupFailed` news reports it.
     /// With several, every parent is marked isolated and goes to the front of PendingSpeedupParents, so each one gets a
     /// CPFP of its own on the next ticks.
