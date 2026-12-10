@@ -46,7 +46,7 @@ Every transaction the coordinator knows about is a `CoordinatedTx`. Its `kind` d
 | `TxKind` | Meaning | Owned by |
 |---|---|---|
 | `Normal` | Plain transaction, no speedup support. | `TransactionEngine` |
-| `NeedsSpeedup(data)` | Parent that wants a CPFP. Carries signing/UTXO metadata until the CPFP is built. | `TransactionEngine` |
+| `NeedsSpeedup { data, isolated }` | Parent that wants a CPFP. Carries signing/UTXO metadata until the CPFP is built. `isolated` is set after a failed multi-parent CPFP, so it gets a CPFP of its own (see [speedup.md](speedup.md)). | `TransactionEngine` |
 | `Speedup(CPFP \| RBF)` | A speedup the coordinator built. | `SpeedupEngine` |
 
 Funding UTXOs are not `CoordinatedTx` records. They live in a separate funding queue keyed by their `OutPoint` (txid + vout), so several UTXOs from the same funding transaction coexist. See [speedup.md](speedup.md) for the queue model.
@@ -162,6 +162,7 @@ Every meaningful event is published as news. The application pulls news with `ge
 | `TransactionStuckInMempool` | A non-speedup tx sits in the mempool past `stuck_in_mempool_blocks`. |
 | `DispatchError` | A non-speedup tx failed to dispatch (after retries / on fatal / on input gone). |
 | `SpeedupDispatchError` | A speedup failed to dispatch. |
+| `SpeedupFailed` | A `NeedsSpeedup` parent cannot be sped up: its own CPFP failed to build or was rejected. It stays dispatched without acceleration. |
 | `TransactionEvicted` | A settled record was removed after `max_tracking_confirmations`. |
 | `MaxFeeRateReached` | A speedup's package rate hit the `max_feerate_sat_vb` cap; no further boosts. |
 | `InvalidFundingUtxo` | `add_funding` got a UTXO below `min_funding_amount_sats`. |

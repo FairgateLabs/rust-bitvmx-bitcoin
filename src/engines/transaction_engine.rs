@@ -33,7 +33,7 @@ impl TransactionEngine {
             .into_iter()
             .filter(|tx| {
                 // Speedups are handled by the speedup engine; Funding records are not broadcastable.
-                matches!(tx.kind, TxKind::Normal | TxKind::NeedsSpeedup(_))
+                matches!(tx.kind, TxKind::Normal | TxKind::NeedsSpeedup { .. })
                     && matches!(
                         tx.state,
                         TransactionState::InMempool | TransactionState::Confirmed
