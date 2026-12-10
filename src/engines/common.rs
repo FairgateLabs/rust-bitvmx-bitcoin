@@ -298,6 +298,13 @@ impl EngineContext {
                 raw
             );
             self.fail_and_cascade(tx, current_height, false)?;
+            // A first CPFP the node kept rejecting with every input intact, for example an anchor script that does not
+            // validate. Isolate its parents, or report the parent if it was alone. A boost has no protocol parents to isolate.
+            if let Ok(kind) = tx.speedup_kind() {
+                if !kind.is_boost() {
+                    self.handle_failed_first_cpfp(kind.parents(), raw)?;
+                }
+            }
         } else {
             debug!(
                 "Transaction({}) dispatch failed (attempt {}/{}), will retry: {}",
@@ -309,6 +316,56 @@ impl EngineContext {
             self.storage.mark_as_retry(txid)?;
         }
         Ok(())
+    }
+
+    /// A first CPFP covering `parents` failed, and the coordinator cannot tell which parent caused it. Reached from two paths:
+    ///   - Build path: `create_cpfp_batch` got a protocol builder error while building the CPFP. No CPFP was saved, and
+    ///     the parents are still in PendingSpeedupParents, since they are only removed after a successful build.
+    ///   - Dispatch path: the CPFP was built and saved, but the node kept rejecting it until its retries ran out (step 3 of
+    ///     `classify_dispatch_error`). The CPFP is already settled Failed, and its parents left PendingSpeedupParents when
+    ///     it was built, so nothing points to them anymore.
+    /// With one parent, that parent is the cause: it leaves PendingSpeedupParents and a `SpeedupFailed` news reports it.
+    /// With several, every parent is marked isolated and goes to the front of PendingSpeedupParents, so each one gets a
+    /// CPFP of its own on the next ticks.
+    pub fn handle_failed_first_cpfp(
+        &self,
+        parents: &[Txid],
+        error: &str,
+    ) -> Result<(), BitcoinCoordinatorError> {
+        if let [only] = parents {
+            // Build path: the parent is still in the list. Dispatch path: already gone, so this is a no-op.
+            self.storage.remove_pending_speedup_parent(*only)?;
+            if let Some(parent) = self.storage.get_tx_by_id(*only)? {
+                warn!(
+                    "CPFP for parent {} failed; it stays dispatched without speedup: {}",
+                    only, error
+                );
+                self.storage.add_news(CoordinatorNews::SpeedupFailed {
+                    parent_txid: parent.txid,
+                    parent_context: parent.context.clone(),
+                })?;
+            }
+            return Ok(());
+        }
+
+        warn!(
+            "CPFP covering parents {:?} failed; isolating each parent into its own CPFP: {}",
+            parents, error
+        );
+        let mut requeue = Vec::new();
+        for txid in parents {
+            if let Some(mut parent) = self.storage.get_tx_by_id(*txid)? {
+                if let TxKind::NeedsSpeedup { isolated, .. } = &mut parent.kind {
+                    *isolated = true;
+                    self.storage.update_tx(&parent)?;
+                    requeue.push(*txid);
+                }
+            }
+        }
+        // Build path: the parents are still in the list, at its front since the batch was taken from there, so the
+        // prepend skips them and the flag alone is enough. Dispatch path: they were removed when the CPFP was built, so
+        // the prepend adds them back, at the front because they already waited one full CPFP cycle.
+        self.storage.prepend_pending_speedup_parents(&requeue)
     }
 
     /// Settle `tx` Failed (applying spent-flag reset and re-add semantics), then recursively settle every ToDispatch
@@ -405,7 +462,7 @@ impl EngineContext {
                 continue;
             }
             if let Some(parent) = self.storage.get_tx_by_id(*p)? {
-                if matches!(parent.kind, TxKind::NeedsSpeedup(_)) {
+                if matches!(parent.kind, TxKind::NeedsSpeedup { .. }) {
                     to_requeue.push(*p);
                 }
             }
