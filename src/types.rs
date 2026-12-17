@@ -4,6 +4,9 @@ use bitvmx_transaction_monitor::types::MonitorNews;
 use protocol_builder::types::{output::SpeedupData, Utxo};
 use serde::{Deserialize, Serialize};
 
+/// The funding channel used by `add_funding` and `dispatch_with_speedup`.
+pub const DEFAULT_FUNDING_CHANNEL: &str = "default";
+
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub enum TransactionState {
     ToDispatch,
@@ -76,6 +79,8 @@ pub enum TxKind {
         /// after its retries). An isolated parent is always built into a CPFP of its own.
         #[serde(default)]
         isolated: bool,
+        /// Funding channel its CPFP is paid from. Only parents of the same channel are batched together.
+        channel: String,
     },
     Speedup(SpeedupKind),
 }
@@ -91,6 +96,8 @@ pub struct FundingData {
     /// True when this record was materialized from a finalized speedup's change output, false for a user-provided UTXO.
     #[serde(default)]
     pub from_speedup: bool,
+    /// Funding channel this UTXO belongs to. Only speedups of this channel spend it.
+    pub channel: String,
 }
 
 /// Shared context stored in every speedup transaction regardless of CPFP/RBF variant.
@@ -109,6 +116,8 @@ pub struct SpeedupContext {
     /// True when this speedup's change output has been consumed by a newer speedup as its funding input.
     #[serde(default)]
     pub spent: bool,
+    /// Funding channel this speedup is paid from. Its change output stays in this channel; an RBF keeps its predecessor's.
+    pub channel: String,
 }
 
 impl SpeedupContext {
@@ -149,8 +158,17 @@ pub enum CoordinatorNews {
         amount: u64,
         min_required: u64,
     },
-    /// No funding UTXO is available.
-    FundingNotAvailable,
+    /// No funding UTXO is available in `channel`. Funding in other channels is never used.
+    FundingNotAvailable {
+        channel: String,
+    },
+    /// `add_funding` / `add_funding_to_channel` got a UTXO that is already registered. It was ignored; `channel` is the
+    /// channel the UTXO already belongs to.
+    DuplicateFundingUtxo {
+        txid: Txid,
+        vout: u32,
+        channel: String,
+    },
     /// Transaction has been in the mempool longer than `stuck_in_mempool_blocks` threshold.
     TransactionStuckInMempool {
         txid: Txid,
@@ -167,8 +185,9 @@ pub enum CoordinatorNews {
         txid: Txid,
         context: String,
     },
-    /// Funding UTXO has insufficient balance to cover a speedup fee.
+    /// The funding of `channel` has insufficient balance to cover a speedup fee.
     InsufficientFunds {
+        channel: String,
         available: u64,
         required: u64,
     },

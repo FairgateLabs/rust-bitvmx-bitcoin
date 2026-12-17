@@ -639,12 +639,20 @@ impl FundingStorage for CoordinatorStorage {
         Ok(out)
     }
 
-    fn append_funding(&self, utxo: Utxo) -> Result<(), BitcoinCoordinatorError> {
+    fn get_funding_record(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<Option<FundingData>, BitcoinCoordinatorError> {
+        CoordinatorStorage::get_funding_record(self, outpoint)
+    }
+
+    fn append_funding(&self, utxo: Utxo, channel: &str) -> Result<(), BitcoinCoordinatorError> {
         let op = OutPoint::new(utxo.txid, utxo.vout);
         let record = FundingData {
             utxo,
             spent: false,
             from_speedup: false,
+            channel: channel.to_string(),
         };
         // Key by OutPoint (txid + vout): multiple UTXOs from the same funding tx coexist.
         self.put_funding_record(&op, &record)?;
@@ -677,13 +685,28 @@ impl FundingStorage for CoordinatorStorage {
         Ok(())
     }
 
-    fn clear_funding_records(&self) -> Result<(), BitcoinCoordinatorError> {
+    fn clear_funding_records(&self, channel: Option<&str>) -> Result<(), BitcoinCoordinatorError> {
+        let mut kept: Vec<OutPoint> = Vec::new();
         for op in self.funding_list()? {
-            let key = self.get_key(StoreKey::Funding(op))?;
-            self.storage.remove(key, None)?;
+            let matches = match channel {
+                None => true,
+                Some(ch) => self
+                    .get_funding_record(&op)?
+                    .is_none_or(|rec| rec.channel == ch),
+            };
+            if matches {
+                let key = self.get_key(StoreKey::Funding(op))?;
+                self.storage.remove(key, None)?;
+            } else {
+                kept.push(op);
+            }
         }
-        let list_key = self.get_key(StoreKey::FundingList)?;
-        self.storage.remove(list_key, None)?;
+        if kept.is_empty() {
+            let list_key = self.get_key(StoreKey::FundingList)?;
+            self.storage.remove(list_key, None)?;
+        } else {
+            self.set_funding_list(&kept)?;
+        }
         Ok(())
     }
 
@@ -708,6 +731,7 @@ impl FundingStorage for CoordinatorStorage {
         };
         let ctx = tx.speedup_kind()?.context();
         let consumed_spent = ctx.spent;
+        let channel = ctx.channel.clone();
         let consumed: Vec<OutPoint> = ctx
             .funding_inputs
             .iter()
@@ -750,6 +774,7 @@ impl FundingStorage for CoordinatorStorage {
             utxo: change,
             spent: consumed_spent,
             from_speedup: true,
+            channel,
         };
         self.put_funding_record(&change_op, &record)?;
         let pos = insert_pos.unwrap().min(list.len());
@@ -785,9 +810,15 @@ mod tests {
     use crate::{
         config::configs::CoordinatorStorageSettings,
         test_utils::StorageTestConfig,
-        types::{FeeInfo, TxKind},
+        types::{FeeInfo, TxKind, DEFAULT_FUNDING_CHANNEL},
     };
     use bitcoin::{transaction::Version, Transaction, Txid};
+
+    fn funding_not_available(channel: &str) -> CoordinatorNews {
+        CoordinatorNews::FundingNotAvailable {
+            channel: channel.to_string(),
+        }
+    }
 
     fn dummy_tx(txid: Txid, state: TransactionState) -> CoordinatedTx {
         CoordinatedTx {
@@ -1065,7 +1096,7 @@ mod tests {
         let storage_backend = StorageTestConfig::new();
         let storage = new_storage(&storage_backend);
 
-        let news = CoordinatorNews::FundingNotAvailable;
+        let news = funding_not_available("a");
 
         storage.add_news(news.clone()).unwrap();
         storage.add_news(news.clone()).unwrap();
@@ -1077,6 +1108,11 @@ mod tests {
         // Repeated reads still return exactly one copy.
         assert_eq!(storage.get_news().unwrap().len(), 1);
 
+        // The same news for another funding channel is a different item: one per channel.
+        storage.add_news(funding_not_available("b")).unwrap();
+        storage.add_news(funding_not_available("b")).unwrap();
+        assert_eq!(storage.get_news().unwrap().len(), 2);
+
         drop(storage);
         storage_backend.remove().unwrap();
     }
@@ -1087,7 +1123,7 @@ mod tests {
         let storage_backend = StorageTestConfig::new();
         let storage = new_storage(&storage_backend);
 
-        let item1 = CoordinatorNews::FundingNotAvailable;
+        let item1 = funding_not_available("a");
         let item2 = CoordinatorNews::EstimateFeerateTooHigh {
             estimated_fee_rate: 50,
             max_fee_rate: 10,
@@ -1112,7 +1148,7 @@ mod tests {
         let storage_backend = StorageTestConfig::new();
         let storage = new_storage(&storage_backend);
 
-        let news = CoordinatorNews::FundingNotAvailable;
+        let news = funding_not_available("a");
         storage.add_news(news.clone()).unwrap();
         storage.get_news().unwrap();
         storage.ack_news(news.clone(), 10).unwrap();
@@ -1144,7 +1180,7 @@ mod tests {
         let storage_backend = StorageTestConfig::new();
         let storage = new_storage(&storage_backend);
 
-        let news = CoordinatorNews::FundingNotAvailable;
+        let news = funding_not_available("a");
         storage.add_news(news.clone()).unwrap();
         storage.ack_news(news.clone(), 5).unwrap();
 
@@ -1376,6 +1412,7 @@ mod tests {
         tx.kind = TxKind::NeedsSpeedup {
             data: SpeedupData::new(Utxo::new(txid, 0, 100_000, &pub_key)),
             isolated: false,
+            channel: DEFAULT_FUNDING_CHANNEL.to_string(),
         };
         tx.settled_block_height = Some(1);
         storage.insert_tx(tx).unwrap();
@@ -1424,6 +1461,7 @@ mod tests {
         parent.kind = TxKind::NeedsSpeedup {
             data: SpeedupData::new(Utxo::new(parent_id, 0, 100_000, &pub_key)),
             isolated: false,
+            channel: DEFAULT_FUNDING_CHANNEL.to_string(),
         };
         parent.settled_block_height = Some(1);
         storage.insert_tx(parent).unwrap();
@@ -1440,6 +1478,7 @@ mod tests {
                 bump_fee_used: 1.0,
                 parent_data: vec![],
                 spent: false,
+                channel: DEFAULT_FUNDING_CHANNEL.to_string(),
             },
         });
         storage.insert_speedup(cpfp).unwrap();
@@ -1498,6 +1537,7 @@ mod tests {
         np1_tx.kind = TxKind::NeedsSpeedup {
             data: SpeedupData::new(Utxo::new(np1, 0, 100, &pub_key)),
             isolated: false,
+            channel: DEFAULT_FUNDING_CHANNEL.to_string(),
         };
         storage.insert_tx(np1_tx).unwrap();
 
@@ -1506,6 +1546,7 @@ mod tests {
         np2_tx.kind = TxKind::NeedsSpeedup {
             data: SpeedupData::new(Utxo::new(np2, 0, 100, &pub_key)),
             isolated: false,
+            channel: DEFAULT_FUNDING_CHANNEL.to_string(),
         };
         storage.insert_tx(np2_tx).unwrap();
 
@@ -1519,6 +1560,7 @@ mod tests {
                 bump_fee_used: 1.0,
                 parent_data: vec![],
                 spent: false,
+                channel: DEFAULT_FUNDING_CHANNEL.to_string(),
             },
         });
         storage.insert_tx(p_sp).unwrap();
@@ -1534,6 +1576,7 @@ mod tests {
                 bump_fee_used: 1.0,
                 parent_data: vec![],
                 spent: false,
+                channel: DEFAULT_FUNDING_CHANNEL.to_string(),
             },
         });
 
@@ -1552,6 +1595,7 @@ mod tests {
                 bump_fee_used: 1.0,
                 parent_data: vec![],
                 spent: false,
+                channel: DEFAULT_FUNDING_CHANNEL.to_string(),
             },
         });
         storage.requeue_protocol_parents(&failed_rbf).unwrap();
@@ -1668,6 +1712,7 @@ mod tests {
         funding_inputs: Vec<protocol_builder::types::Utxo>,
         change_sats: u64,
         state: TransactionState,
+        channel: &str,
     ) -> CoordinatedTx {
         let txid = random_txid();
         let tx = bitcoin::Transaction {
@@ -1689,13 +1734,15 @@ mod tests {
                 bump_fee_used: 1.0,
                 parent_data: vec![],
                 spent: false,
+                channel: channel.to_string(),
             },
         });
         t
     }
 
-    /// Surface check: append (OutPoint-keyed) → read order → same-txid coexistence → set_spent on funding
-    /// and on a live speedup → no-op on wrong-kind / missing → clear wipes everything.
+    /// Surface check: append (OutPoint-keyed, with its channel) → read order → same-txid coexistence → set_spent on
+    /// funding and on a live speedup → no-op on wrong-kind / missing → clear of one channel keeps the others → clear
+    /// of every channel wipes everything.
     #[test]
     fn test_funding_storage_surface() {
         let storage_backend = StorageTestConfig::new();
@@ -1711,12 +1758,14 @@ mod tests {
         let shared = random_txid();
         let u1 = Utxo::new(shared, 0, 1_000, &pub_key);
         let u2 = Utxo::new(shared, 1, 2_000, &pub_key);
-        FundingStorage::append_funding(&storage, u1.clone()).unwrap();
-        FundingStorage::append_funding(&storage, u2.clone()).unwrap();
+        FundingStorage::append_funding(&storage, u1.clone(), DEFAULT_FUNDING_CHANNEL).unwrap();
+        FundingStorage::append_funding(&storage, u2.clone(), "other").unwrap();
         let records = FundingStorage::read_funding_records(&storage).unwrap();
         assert_eq!(records.len(), 2, "same-txid UTXOs must both survive");
         assert_eq!(records[0].utxo, u1);
         assert_eq!(records[1].utxo, u2);
+        assert_eq!(records[0].channel, DEFAULT_FUNDING_CHANNEL);
+        assert_eq!(records[1].channel, "other");
         assert!(!records[0].spent && !records[1].spent);
         assert!(!records[0].from_speedup && !records[1].from_speedup);
 
@@ -1746,6 +1795,7 @@ mod tests {
                 bump_fee_used: 1.0,
                 parent_data: vec![],
                 spent: false,
+                channel: DEFAULT_FUNDING_CHANNEL.to_string(),
             },
         });
         storage.insert_tx(s).unwrap();
@@ -1762,8 +1812,28 @@ mod tests {
         FundingStorage::set_spent(&storage, OutPoint::new(normal_id, 0), true).unwrap();
         FundingStorage::set_spent(&storage, OutPoint::new(random_txid(), 0), true).unwrap();
 
-        // clear wipes the list AND the funding records.
-        FundingStorage::clear_funding_records(&storage).unwrap();
+        // Clearing a channel with no records changes nothing.
+        FundingStorage::clear_funding_records(&storage, Some("never-created")).unwrap();
+        assert_eq!(
+            FundingStorage::read_funding_records(&storage)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Clearing one channel removes only its records; the other channel's record and list entry stay.
+        FundingStorage::clear_funding_records(&storage, Some("other")).unwrap();
+        let records = FundingStorage::read_funding_records(&storage).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].utxo, u1);
+        assert!(storage
+            .get_funding_record(&OutPoint::new(shared, 1))
+            .unwrap()
+            .is_none());
+        FundingStorage::append_funding(&storage, u2.clone(), "other").unwrap();
+
+        // Clearing every channel wipes the list AND the funding records.
+        FundingStorage::clear_funding_records(&storage, None).unwrap();
         assert!(FundingStorage::read_funding_records(&storage)
             .unwrap()
             .is_empty());
@@ -1783,18 +1853,20 @@ mod tests {
     ///   3. A second finalize matches the earlier materialized change by its OutPoint.
     ///   4. Multi-match removes both stale entries and inserts the new change.
     ///   5. Removed funding records are dropped.
+    ///   6. Each materialized change stays in the speedup's channel (a non-default one here).
     #[test]
     fn test_replace_funding_on_finalize_lifecycle() {
         let storage_backend = StorageTestConfig::new();
         let storage = new_storage(&storage_backend);
         let pub_key = dummy_pubkey();
+        let ch = "x";
 
         // Seed the funding queue with U1 (user funding).
         let u1 = Utxo::new(random_txid(), 0, 100_000, &pub_key);
-        FundingStorage::append_funding(&storage, u1.clone()).unwrap();
+        FundingStorage::append_funding(&storage, u1.clone(), ch).unwrap();
 
         // S1 consumes U1; insert via insert_speedup so SpeedupList tracks it.
-        let s1 = cpfp_with_change(vec![u1.clone()], 90_000, TransactionState::InMempool);
+        let s1 = cpfp_with_change(vec![u1.clone()], 90_000, TransactionState::InMempool, ch);
         storage.insert_speedup(s1.clone()).unwrap();
         storage
             .settle_tx(s1.txid, TransactionState::Finalized, 1)
@@ -1807,6 +1879,7 @@ mod tests {
         assert_eq!(records[0].utxo.txid, s1.txid);
         assert_eq!(records[0].utxo.amount, 90_000);
         assert!(records[0].from_speedup);
+        assert_eq!(records[0].channel, ch);
         assert!(storage
             .get_funding_record(&OutPoint::new(u1.txid, u1.vout))
             .unwrap()
@@ -1819,7 +1892,7 @@ mod tests {
 
         // Append U2 after S1's change. Queue = [S1's change, U2].
         let u2 = Utxo::new(random_txid(), 0, 50_000, &pub_key);
-        FundingStorage::append_funding(&storage, u2.clone()).unwrap();
+        FundingStorage::append_funding(&storage, u2.clone(), ch).unwrap();
         assert_eq!(
             FundingStorage::read_funding_records(&storage)
                 .unwrap()
@@ -1833,6 +1906,7 @@ mod tests {
             vec![s1_change, u2.clone()],
             130_000,
             TransactionState::InMempool,
+            ch,
         );
         storage.insert_speedup(s2.clone()).unwrap();
         storage
@@ -1845,6 +1919,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].utxo.txid, s2.txid);
         assert!(records[0].from_speedup);
+        assert_eq!(records[0].channel, ch);
         assert!(storage
             .get_funding_record(&OutPoint::new(s1.txid, 0))
             .unwrap()
@@ -1873,7 +1948,8 @@ mod tests {
 
         // Seed a queue entry that must remain untouched across all 3 calls.
         let untouched = Utxo::new(random_txid(), 0, 7_777, &pub_key);
-        FundingStorage::append_funding(&storage, untouched.clone()).unwrap();
+        FundingStorage::append_funding(&storage, untouched.clone(), DEFAULT_FUNDING_CHANNEL)
+            .unwrap();
         let snapshot = || FundingStorage::read_funding_records(&storage).unwrap();
         assert_eq!(snapshot().len(), 1);
 
@@ -1886,6 +1962,7 @@ mod tests {
             vec![Utxo::new(random_txid(), 0, 1_000, &pub_key)],
             500,
             TransactionState::Finalized,
+            DEFAULT_FUNDING_CHANNEL,
         );
         storage.insert_speedup(orphan.clone()).unwrap();
         FundingStorage::replace_funding_on_finalize(&storage, orphan.txid).unwrap();

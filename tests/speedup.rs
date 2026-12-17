@@ -17,7 +17,7 @@ use bitcoin_coordinator::{
         funding::{FundingManager, FundingStorage},
         storage::CoordinatorStorage,
     },
-    types::{CoordinatorNews, TransactionState},
+    types::{CoordinatorNews, TransactionState, DEFAULT_FUNDING_CHANNEL},
 };
 use bitvmx_bitcoin_rpc::bitcoin_client::BitcoinClientApi;
 use bitvmx_transaction_monitor::config::MonitorSettingsConfig;
@@ -500,13 +500,17 @@ fn test_two_funding_utxos_same_txid_both_consumed() {
         Rc::clone(&fstore) as Rc<dyn FundingStorage>,
     );
     let no_speedups = fstore.get_speedups_ordered().unwrap();
-    let (first, _) = mgr.get_funding(&no_speedups).unwrap().expect("first claim");
+    let ch = DEFAULT_FUNDING_CHANNEL;
+    let (first, _) = mgr
+        .get_funding(&no_speedups, ch)
+        .unwrap()
+        .expect("first claim");
     let (second, _) = mgr
-        .get_funding(&no_speedups)
+        .get_funding(&no_speedups, ch)
         .unwrap()
         .expect("second claim: the sibling same-txid UTXO must be claimable");
     assert!(
-        mgr.get_funding(&no_speedups).unwrap().is_none(),
+        mgr.get_funding(&no_speedups, ch).unwrap().is_none(),
         "exactly two funding UTXOs were available"
     );
     let claimed: std::collections::HashSet<OutPoint> = [
@@ -991,7 +995,7 @@ fn test_cpfp_no_funding() {
     assert!(
         news.coordinator_news
             .iter()
-            .any(|n| matches!(n, CoordinatorNews::FundingNotAvailable)),
+            .any(|n| matches!(n, CoordinatorNews::FundingNotAvailable { channel } if channel == DEFAULT_FUNDING_CHANNEL)),
         "Expected FundingNotAvailable news; got {:?}",
         news.coordinator_news
     );
@@ -1148,8 +1152,8 @@ fn test_cpfp_capped_then_insufficient_funding_emit_news() {
     assert!(
         news_b.coordinator_news.iter().any(|n| matches!(
             n,
-            CoordinatorNews::InsufficientFunds { available, required }
-                if *available <= cpfp1_leftover && *required > *available,
+            CoordinatorNews::InsufficientFunds { channel, available, required }
+                if channel == DEFAULT_FUNDING_CHANNEL && *available <= cpfp1_leftover && *required > *available,
         )),
         "expected InsufficientFunds with available<=cpfp1_leftover ({}) and required>available; got {:?}",
         cpfp1_leftover,
@@ -2814,7 +2818,7 @@ fn test_cpfp_built_for_parent_confirmed_before_funding() {
             .unwrap()
             .coordinator_news
             .iter()
-            .any(|n| matches!(n, CoordinatorNews::FundingNotAvailable)),
+            .any(|n| matches!(n, CoordinatorNews::FundingNotAvailable { .. })),
         "FundingNotAvailable news must be emitted while funding is absent"
     );
 
@@ -3923,6 +3927,374 @@ fn test_rbf_fee_rejection_is_retried() {
         (TransactionState::ToDispatch, 1),
         "a fee rejection of an RBF must be retried, not failed as a missing input"
     );
+
+    drop(coordinator);
+    drop(coord_storage);
+    setup.end_all().unwrap();
+}
+
+// =============================================================================
+// FUNDING CHANNEL TESTS
+// =============================================================================
+
+/// Funding channels are independent funding chains. One coordinator, four channels, `max_unconfirmed_ancestors` = 25:
+/// - "a" and "b" are funded: their parents get one CPFP each in the same tick, each paid by its own channel's UTXO.
+/// - "c" (never funded yet) and the default channel (empty) behave the same: their parents wait, with one
+///   `FundingNotAvailable` per channel, and never use the funding of "a" or "b".
+/// - A UTXO already in "a" offered to "b" is rejected with `DuplicateFundingUtxo` naming "a".
+/// - One stale block boosts each channel on its own: each boost is a CPFP spending its own channel's tip.
+/// - Funding added later to "c" unblocks its parent, while in the same tick a new parent on "a" chains on a's tip.
+/// - Funding added to the default channel unblocks the default parent.
+/// - One block confirms every parent: the node accepted all the chains.
+#[test]
+fn test_funding_channels_are_independent_chains() {
+    init_trace();
+
+    let setup = TestSetup::new(TestSetupConfig::default()).unwrap();
+    let key_manager = TestKeyManager::new();
+    let coordinator = create_coordinator_with_km(&setup, key_manager.rc(), rebuild_settings(25));
+    let coord_storage = get_coord_storage(&setup);
+    let (a, b, c, default) = ("a", "b", "c", DEFAULT_FUNDING_CHANNEL);
+
+    let fund = || {
+        create_funded_speedup_utxo(
+            &setup.bitcoin_client,
+            &key_manager,
+            Network::Regtest,
+            1_000_000,
+        )
+        .unwrap()
+    };
+    let parent = || {
+        create_coordinator_parent_tx(
+            &setup.bitcoin_client,
+            &key_manager,
+            Network::Regtest,
+            200_000,
+        )
+        .unwrap()
+    };
+    let (fa, fb, fc, fd) = (fund(), fund(), fund(), fund());
+    let (pa1, sda1) = parent();
+    let (pb1, sdb1) = parent();
+    let (pc1, sdc1) = parent();
+    let (pd1, sdd1) = parent();
+    let (pa2, sda2) = parent();
+    let (pa1_id, pb1_id, pc1_id, pd1_id, pa2_id) = (
+        pa1.compute_txid(),
+        pb1.compute_txid(),
+        pc1.compute_txid(),
+        pd1.compute_txid(),
+        pa2.compute_txid(),
+    );
+
+    tick_until_ready(&coordinator).unwrap();
+    coordinator.add_funding_to_channel(fa.clone(), a).unwrap();
+    coordinator.add_funding_to_channel(fb.clone(), b).unwrap();
+    coordinator.add_funding_to_channel(fa.clone(), b).unwrap(); // Already in "a": rejected.
+    coordinator
+        .dispatch_with_speedup_on_channel(pa1, sda1, ctx("a1"), None, None, a)
+        .unwrap();
+    coordinator
+        .dispatch_with_speedup_on_channel(pb1, sdb1, ctx("b1"), None, None, b)
+        .unwrap();
+    coordinator
+        .dispatch_with_speedup_on_channel(pc1, sdc1, ctx("c1"), None, None, c)
+        .unwrap();
+    coordinator
+        .dispatch_with_speedup(pd1, sdd1, ctx("d1"), None, None)
+        .unwrap();
+
+    // Tick 1: "a" and "b" each get one CPFP paid by their own UTXO. "c" and the default channel wait.
+    coordinator.tick().unwrap();
+    let a_cpfp = speedups_of(&coord_storage, a);
+    let b_cpfp = speedups_of(&coord_storage, b);
+    assert_eq!((a_cpfp.len(), b_cpfp.len()), (1, 1), "one CPFP per funded channel");
+    let (a_cpfp, b_cpfp) = (a_cpfp[0].clone(), b_cpfp[0].clone());
+    assert_eq!(a_cpfp.speedup_kind().unwrap().parents(), &[pa1_id]);
+    assert_eq!(b_cpfp.speedup_kind().unwrap().parents(), &[pb1_id]);
+    assert_eq!(first_funding(&a_cpfp), outpoint(&fa));
+    assert_eq!(first_funding(&b_cpfp), outpoint(&fb));
+    assert_eq!(
+        coord_storage.get_speedups_ordered().unwrap().len(),
+        2,
+        "the unfunded channels must not get a CPFP"
+    );
+    let pending: Vec<bitcoin::Txid> = coord_storage
+        .get_pending_speedup_parents()
+        .unwrap()
+        .iter()
+        .map(|p| p.txid)
+        .collect();
+    assert_eq!(pending, vec![pc1_id, pd1_id]);
+
+    let news = coordinator.get_news(None).unwrap();
+    let cn = &news.coordinator_news;
+    assert!(cn.contains(&funding_not_available(c)), "got {:?}", cn);
+    assert!(cn.contains(&funding_not_available(default)), "got {:?}", cn);
+    assert!(!cn.contains(&funding_not_available(a)) && !cn.contains(&funding_not_available(b)));
+    assert!(
+        cn.contains(&CoordinatorNews::DuplicateFundingUtxo {
+            txid: fa.txid,
+            vout: fa.vout,
+            channel: a.to_string(),
+        }),
+        "got {:?}",
+        cn
+    );
+    ack_all_news(&coordinator, &news);
+
+    for id in [a_cpfp.txid, b_cpfp.txid] {
+        assert!(tick_until_state(&coordinator, &coord_storage, id, TransactionState::InMempool, 3).unwrap());
+    }
+
+    // One stale block: each channel is boosted on its own, by a CPFP spending its own tip's change.
+    mine_empty_blocks(&setup.bitcoin_client, 1, &setup.regtest_wallet).unwrap();
+    coordinator.tick().unwrap();
+    let mut boosts = Vec::new();
+    for (ch, tip) in [(a, &a_cpfp), (b, &b_cpfp)] {
+        let chain = speedups_of(&coord_storage, ch);
+        assert_eq!(chain.len(), 2, "channel {ch} must get its own boost");
+        let boost = chain[1].clone();
+        let kind = boost.speedup_kind().unwrap();
+        assert!(kind.is_boost() && !kind.is_rbf(), "channel {ch}: boost must be a CPFP");
+        assert_eq!(first_funding(&boost).txid, tip.txid, "channel {ch}: boost must spend its own tip");
+        boosts.push(boost);
+    }
+    for boost in &boosts {
+        assert!(tick_until_state(
+            &coordinator,
+            &coord_storage,
+            boost.txid,
+            TransactionState::InMempool,
+            3
+        )
+        .unwrap());
+    }
+    let a_boost = boosts[0].clone();
+
+    // Funding added to "c" unblocks its parent. In the same tick a new parent on "a" chains on a's tip, not on "c" or "b".
+    coordinator.add_funding_to_channel(fc.clone(), c).unwrap();
+    coordinator
+        .dispatch_with_speedup_on_channel(pa2, sda2, ctx("a2"), None, None, a)
+        .unwrap();
+    coordinator.tick().unwrap();
+    let c_chain = speedups_of(&coord_storage, c);
+    assert_eq!(c_chain.len(), 1);
+    assert_eq!(c_chain[0].speedup_kind().unwrap().parents(), &[pc1_id]);
+    assert_eq!(first_funding(&c_chain[0]), outpoint(&fc));
+    let a_chain = speedups_of(&coord_storage, a);
+    assert_eq!(a_chain.len(), 3);
+    assert_eq!(a_chain[2].speedup_kind().unwrap().parents(), &[pa2_id]);
+    assert_eq!(first_funding(&a_chain[2]).txid, a_boost.txid);
+    assert_eq!(speedups_of(&coord_storage, b).len(), 2, "channel b is untouched");
+    let pending: Vec<bitcoin::Txid> = coord_storage
+        .get_pending_speedup_parents()
+        .unwrap()
+        .iter()
+        .map(|p| p.txid)
+        .collect();
+    assert_eq!(pending, vec![pd1_id], "the default channel is still empty");
+
+    // Funding added to the default channel unblocks the default parent.
+    coordinator.add_funding(fd.clone()).unwrap();
+    coordinator.tick().unwrap();
+    let d_chain = speedups_of(&coord_storage, default);
+    assert_eq!(d_chain.len(), 1);
+    assert_eq!(d_chain[0].speedup_kind().unwrap().parents(), &[pd1_id]);
+    assert_eq!(first_funding(&d_chain[0]), outpoint(&fd));
+    assert!(coord_storage
+        .get_pending_speedup_parents()
+        .unwrap()
+        .is_empty());
+
+    // Every speedup reaches the mempool, then one block confirms every parent.
+    for s in coord_storage.get_speedups_ordered().unwrap() {
+        assert!(tick_until_state(&coordinator, &coord_storage, s.txid, TransactionState::InMempool, 3).unwrap());
+    }
+    mine_blocks(&setup.bitcoin_client, 1, &setup.regtest_wallet).unwrap();
+    coordinator.tick().unwrap();
+    for id in [pa1_id, pb1_id, pc1_id, pd1_id, pa2_id] {
+        let state = coord_storage.get_tx_by_id(id).unwrap().unwrap().state;
+        assert!(
+            matches!(state, TransactionState::Confirmed | TransactionState::Finalized),
+            "parent {id} must confirm; got {state:?}"
+        );
+    }
+
+    drop(coordinator);
+    drop(coord_storage);
+    setup.end_all().unwrap();
+}
+
+/// The chain limit, and so the CPFP-or-RBF choice of a boost, is per channel. With `max_unconfirmed_ancestors` = 3,
+/// each channel's chain (its parent, its CPFP, its first boost) reaches the limit on its own:
+/// - The first boost of each channel is a CPFP. Counted over both channels, the four unconfirmed txs would already exceed
+///   the limit and this boost would be an RBF.
+/// - The second boost of each channel is an RBF replacing that channel's own tip and inheriting its funding.
+#[test]
+fn test_funding_channels_chain_limit_is_per_channel() {
+    init_trace();
+
+    let setup = TestSetup::new(TestSetupConfig::default()).unwrap();
+    let key_manager = TestKeyManager::new();
+    let coordinator = create_coordinator_with_km(&setup, key_manager.rc(), cpfp_settings());
+    let coord_storage = get_coord_storage(&setup);
+    let channels = ["a", "b"];
+
+    let inputs: Vec<_> = channels
+        .iter()
+        .map(|_| {
+            let funding = create_funded_speedup_utxo(
+                &setup.bitcoin_client,
+                &key_manager,
+                Network::Regtest,
+                1_000_000,
+            )
+            .unwrap();
+            let (tx, sd) = create_coordinator_parent_tx(
+                &setup.bitcoin_client,
+                &key_manager,
+                Network::Regtest,
+                200_000,
+            )
+            .unwrap();
+            (funding, tx, sd)
+        })
+        .collect();
+    tick_until_ready(&coordinator).unwrap();
+    for (ch, (funding, tx, sd)) in channels.into_iter().zip(inputs) {
+        coordinator.add_funding_to_channel(funding, ch).unwrap();
+        coordinator
+            .dispatch_with_speedup_on_channel(tx, sd, ctx(ch), None, None, ch)
+            .unwrap();
+    }
+
+    // Each round: tick to build, then drive every new speedup to the mempool, then one stale block.
+    let drive_to_mempool = |expected_len: usize| {
+        for ch in channels {
+            let chain = speedups_of(&coord_storage, ch);
+            assert_eq!(chain.len(), expected_len, "channel {ch}");
+            let last = chain.last().unwrap().txid;
+            assert!(tick_until_state(&coordinator, &coord_storage, last, TransactionState::InMempool, 3).unwrap());
+        }
+    };
+
+    coordinator.tick().unwrap();
+    drive_to_mempool(1);
+
+    // First boost: each channel's chain is {parent, CPFP} = 2, so the boost (3) fits as a CPFP.
+    mine_empty_blocks(&setup.bitcoin_client, 1, &setup.regtest_wallet).unwrap();
+    coordinator.tick().unwrap();
+    for ch in channels {
+        let chain = speedups_of(&coord_storage, ch);
+        let kind = chain[1].speedup_kind().unwrap();
+        assert!(!kind.is_rbf(), "channel {ch}: first boost must be a CPFP");
+        assert_eq!(first_funding(&chain[1]).txid, chain[0].txid);
+    }
+    drive_to_mempool(2);
+
+    // Second boost: each channel's chain is {parent, CPFP, boost} = 3, so the boost is an RBF of that channel's tip.
+    mine_empty_blocks(&setup.bitcoin_client, 1, &setup.regtest_wallet).unwrap();
+    coordinator.tick().unwrap();
+    for ch in channels {
+        let chain = speedups_of(&coord_storage, ch);
+        assert_eq!(chain.len(), 3, "channel {ch}");
+        let (tip, rbf) = (&chain[1], &chain[2]);
+        match rbf.speedup_kind().unwrap() {
+            bitcoin_coordinator::types::SpeedupKind::RBF { replaces, context, .. } => {
+                assert_eq!(*replaces, tip.txid, "channel {ch}: RBF must replace its own tip");
+                assert_eq!(context.channel, ch);
+                assert_eq!(first_funding(rbf), first_funding(tip), "channel {ch}: RBF inherits its tip's funding");
+            }
+            other => panic!("channel {ch}: second boost must be an RBF; got {other:?}"),
+        }
+    }
+    drive_to_mempool(3);
+
+    drop(coordinator);
+    drop(coord_storage);
+    setup.end_all().unwrap();
+}
+
+/// A channel whose funding cannot pay its CPFP does not use another channel's funding, and does not stop the other
+/// channel from building. Channel "small" holds a 10 000-sat UTXO, too little at the inflated fee rate; channel "big"
+/// holds a 1 000 000-sat one. After one tick:
+/// - "big" has its CPFP, paid only by the big UTXO.
+/// - "small" has no CPFP: its parent stays pending, its UTXO is released, and the news is `InsufficientFunds` for "small".
+#[test]
+fn test_funding_channel_insufficient_does_not_borrow() {
+    init_trace();
+
+    let setup = TestSetup::new(TestSetupConfig::default()).unwrap();
+    let key_manager = TestKeyManager::new();
+    let coordinator =
+        create_coordinator_with_km(&setup, key_manager.rc(), multi_funding_settings());
+    let coord_storage = get_coord_storage(&setup);
+    let (small, big) = ("small", "big");
+
+    let fund = |amount: u64| {
+        create_funded_speedup_utxo(&setup.bitcoin_client, &key_manager, Network::Regtest, amount)
+            .unwrap()
+    };
+    let parent = || {
+        create_coordinator_parent_tx(
+            &setup.bitcoin_client,
+            &key_manager,
+            Network::Regtest,
+            200_000,
+        )
+        .unwrap()
+    };
+    let (f_small, f_big) = (fund(10_000), fund(1_000_000));
+    let (ps, sds) = parent();
+    let (pb, sdb) = parent();
+    let (ps_id, pb_id) = (ps.compute_txid(), pb.compute_txid());
+
+    tick_until_ready(&coordinator).unwrap();
+    coordinator.add_funding_to_channel(f_small.clone(), small).unwrap();
+    coordinator.add_funding_to_channel(f_big.clone(), big).unwrap();
+    coordinator
+        .dispatch_with_speedup_on_channel(ps, sds, ctx("small"), None, None, small)
+        .unwrap();
+    coordinator
+        .dispatch_with_speedup_on_channel(pb, sdb, ctx("big"), None, None, big)
+        .unwrap();
+
+    coordinator.tick().unwrap();
+    let all = coord_storage.get_speedups_ordered().unwrap();
+    assert_eq!(all.len(), 1, "only the big channel can build");
+    assert_eq!(all[0].funding_channel(), Some(big));
+    assert_eq!(all[0].speedup_kind().unwrap().parents(), &[pb_id]);
+    assert_eq!(all[0].speedup_kind().unwrap().context().funding_inputs.len(), 1);
+    assert_eq!(first_funding(&all[0]), outpoint(&f_big));
+    let pending: Vec<bitcoin::Txid> = coord_storage
+        .get_pending_speedup_parents()
+        .unwrap()
+        .iter()
+        .map(|p| p.txid)
+        .collect();
+    assert_eq!(pending, vec![ps_id]);
+    let small_record = coord_storage
+        .get_funding_record(&outpoint(&f_small))
+        .unwrap()
+        .unwrap();
+    assert!(!small_record.spent, "the small UTXO must be released");
+    let news = coordinator.get_news(None).unwrap();
+    assert!(
+        news.coordinator_news.iter().any(|n| matches!(
+            n,
+            CoordinatorNews::InsufficientFunds { channel, available, .. }
+                if channel == small && *available == f_small.amount
+        )),
+        "got {:?}",
+        news.coordinator_news
+    );
+    assert!(!news
+        .coordinator_news
+        .iter()
+        .any(|n| matches!(n, CoordinatorNews::FundingNotAvailable { .. })));
+    ack_all_news(&coordinator, &news);
 
     drop(coordinator);
     drop(coord_storage);

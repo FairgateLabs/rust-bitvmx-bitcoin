@@ -127,6 +127,7 @@ pub fn cpfp_coordinated_tx(seed: u8, fee_rate: u64) -> CoordinatedTx {
             bump_fee_used: 1.0,
             parent_data: vec![],
             spent: false,
+            channel: crate::types::DEFAULT_FUNDING_CHANNEL.to_string(),
         },
     });
     tx.state = TransactionState::InMempool;

@@ -27,7 +27,10 @@ use crate::{
         common::EngineContext, speedup_engine::SpeedupEngine, transaction_engine::TransactionEngine,
     },
     errors::BitcoinCoordinatorError,
-    types::{AckNews, CoordinatedTx, CoordinatorNews, News, TransactionState, TxKind},
+    types::{
+        AckNews, CoordinatedTx, CoordinatorNews, News, TransactionState, TxKind,
+        DEFAULT_FUNDING_CHANNEL,
+    },
 };
 
 pub struct BitcoinCoordinator {
@@ -107,8 +110,8 @@ impl BitcoinCoordinator {
     /// 3. Dispatch `ToDispatch` non-speedups (parents and plain txs).
     /// 4. Dispatch `ToDispatch` speedups built in a previous tick (or
     ///    re-queued by step 2's not_found path).
-    /// 5. Boost the latest live speedup if stale; save `ToDispatch` for next tick.
-    /// 6. Build one CPFP batch for pending parents; save `ToDispatch` for next tick.
+    /// 5. Per funding channel, boost the latest live speedup if stale; save `ToDispatch` for next tick.
+    /// 6. Per funding channel, build one CPFP batch for pending parents; save `ToDispatch` for next tick.
     pub fn tick(&self) -> Result<(), BitcoinCoordinatorError> {
         self.tx_engine.ctx.monitor.tick()?;
 
@@ -123,8 +126,8 @@ impl BitcoinCoordinator {
         self.tx_engine.review_active()?;
         self.speedup_engine.review_speedups()?;
         self.tx_engine.dispatch_pending()?;
-        let boost_failed = self.speedup_engine.dispatch_pending_speedups()?;
-        self.speedup_engine.boost_if_stale(boost_failed)?;
+        let boost_failed_channels = self.speedup_engine.dispatch_pending_speedups()?;
+        self.speedup_engine.boost_if_stale(&boost_failed_channels)?;
         self.speedup_engine.create_cpfp_batch()?;
 
         Ok(())
@@ -161,7 +164,8 @@ impl BitcoinCoordinator {
         Ok(())
     }
 
-    /// Registers a transaction for dispatch with CPFP speedup support enabled.
+    /// Registers a transaction for dispatch with CPFP speedup support enabled,
+    /// paid from the default funding channel.
     ///
     /// Stuck-in-mempool detection is always disabled: the coordinator boosts
     /// the parent automatically when it persists in the mempool.
@@ -181,6 +185,38 @@ impl BitcoinCoordinator {
         target_block_height: Option<u32>,
         confirmation_trigger: Option<u32>,
     ) -> Result<(), BitcoinCoordinatorError> {
+        self.dispatch_with_speedup_on_channel(
+            tx,
+            speedup_data,
+            context,
+            target_block_height,
+            confirmation_trigger,
+            DEFAULT_FUNDING_CHANNEL,
+        )
+    }
+
+    /// Registers a transaction for dispatch with CPFP speedup support enabled, paid from funding channel `channel`.
+    /// Its CPFPs and boosts spend only that channel's funding UTXOs and the change of that channel's speedups, so they
+    /// form a chain separate from other channels. A channel with no funding (or one never created) is not an error: the
+    /// tx is dispatched, its CPFP waits with a `FundingNotAvailable { channel }` news until funding is added to it.
+    ///
+    /// * `tx` - Signed parent transaction.
+    /// * `speedup_data` - Signing/UTXO metadata used to build a CPFP for `tx`.
+    /// * `context` - Opaque client-defined tag echoed back in news for this tx.
+    /// * `target_block_height` - Earliest block at which to broadcast. `None`
+    ///   means dispatch as soon as possible.
+    /// * `confirmation_trigger` - Emit a confirmation news at this confirmation
+    ///   count. `None` disables it.
+    /// * `channel` - Funding channel that pays for the speedups of `tx`.
+    pub fn dispatch_with_speedup_on_channel(
+        &self,
+        tx: Transaction,
+        speedup_data: SpeedupData,
+        context: String,
+        target_block_height: Option<u32>,
+        confirmation_trigger: Option<u32>,
+        channel: &str,
+    ) -> Result<(), BitcoinCoordinatorError> {
         let txid = tx.compute_txid();
         // Stuck-in-mempool detection is not needed: the coordinator will create
         // a boost (CPFP/RBF) when a speedup-enabled parent is stuck.
@@ -189,13 +225,17 @@ impl BitcoinCoordinator {
             TxKind::NeedsSpeedup {
                 data: speedup_data,
                 isolated: false,
+                channel: channel.to_string(),
             },
             context,
             target_block_height,
             confirmation_trigger,
             None,
         )?;
-        info!("Transaction({}) registered for dispatch with speedup", txid);
+        info!(
+            "Transaction({}) registered for dispatch with speedup on channel {}",
+            txid, channel
+        );
         Ok(())
     }
 
@@ -272,17 +312,35 @@ impl BitcoinCoordinator {
         Ok(())
     }
 
-    /// Registers a funding UTXO available to pay future speedup fees. Emits an
-    /// `InvalidFundingUtxo` news item when the UTXO is below
-    /// `min_funding_amount_sats` instead of storing it.
+    /// Registers a funding UTXO in the default funding channel.
     ///
     /// * `utxo` - Spendable UTXO to register as funding.
     pub fn add_funding(&self, utxo: Utxo) -> Result<(), BitcoinCoordinatorError> {
+        self.add_funding_to_channel(utxo, DEFAULT_FUNDING_CHANNEL)
+    }
+
+    /// Registers a funding UTXO in funding channel `channel`, available to pay the speedups of txs dispatched on that
+    /// channel. The channel exists from its first funding UTXO on; any name works. Emits an `InvalidFundingUtxo` news item
+    /// when the UTXO is below `min_funding_amount_sats`, and a `DuplicateFundingUtxo` news item when the UTXO is already
+    /// registered (in any channel), instead of storing it.
+    ///
+    /// * `utxo` - Spendable UTXO to register as funding.
+    /// * `channel` - Funding channel the UTXO belongs to.
+    pub fn add_funding_to_channel(
+        &self,
+        utxo: Utxo,
+        channel: &str,
+    ) -> Result<(), BitcoinCoordinatorError> {
         info!(
-            "Funding added | Txid({}) | Vout({}) | Amount({})",
-            utxo.txid, utxo.vout, utxo.amount
+            "Funding added | Txid({}) | Vout({}) | Amount({}) | Channel({})",
+            utxo.txid, utxo.vout, utxo.amount, channel
         );
-        if let Some(news) = self.tx_engine.ctx.funding_manager.set_funding(utxo)? {
+        if let Some(news) = self
+            .tx_engine
+            .ctx
+            .funding_manager
+            .set_funding(utxo, channel)?
+        {
             self.tx_engine.ctx.storage.add_news(news)?;
         }
         Ok(())
