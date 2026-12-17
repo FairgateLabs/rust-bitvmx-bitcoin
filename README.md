@@ -57,6 +57,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full tick pipeline an
 
 > 💡 **Stuck plain transaction.** `TransactionStuckInMempool` fires once per block past the threshold. To unblock: dispatch a CPFP spending one of its outputs via `dispatch_without_speedup`. The coordinator tracks both and mines them together.
 
+> 💡 **A parent that cannot be sped up.** When a batch CPFP fails to build or is rejected, each parent gets a CPFP of its own. A parent whose own CPFP fails is reported with `SpeedupFailed` and stays dispatched without acceleration.
+
 > ⚠️ **`cancel` only works pre-dispatch.** Only `Normal` / `NeedsSpeedup` txs still in `ToDispatch` and never broadcast are cancellable. Once a tx has been broadcast (`InMempool` / `Confirmed` / `Finalized` / `Failed`, or back in `ToDispatch` after a broadcast), or if the txid is internal (Speedup) or a funding UTXO, the request is refused and a news item is emitted. A txid the coordinator does not know under the given context (for example one registered only through `monitor`, or one it tracks under another context) is passed to the monitor's cancel, and the coordinator's own record is left untouched.
 
 > ⚠️ **A txid can be registered only once while it is live.** A `dispatch*` call for a txid the coordinator still stores is discarded with a warning log, except when that tx settled `Failed`: then it is registered again from scratch (state `ToDispatch`, full retry budget).

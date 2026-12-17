@@ -22,6 +22,8 @@ use bitcoin_coordinator::{
 use bitvmx_bitcoin_rpc::bitcoin_client::BitcoinClientApi;
 use bitvmx_transaction_monitor::config::MonitorSettingsConfig;
 use bitvmx_transaction_monitor::types::MonitorTarget;
+use key_manager::key_type::BitcoinKeyType;
+use protocol_builder::types::{output::SpeedupData, Utxo};
 
 // =============================================================================
 // Helpers
@@ -680,6 +682,270 @@ fn test_cpfp_two_parents() {
 // =============================================================================
 // ERROR / EDGE CASE TESTS
 // =============================================================================
+
+/// A batch CPFP that builds but that the node keeps rejecting isolates its parents once its retries run out. The bad
+/// parent's output is locked to one coordinator key while its SpeedupData carries another one, so the anchor is signed
+/// fine but its witness does not satisfy the output script, and every input stays intact (step 3, retried). Expected:
+/// - Every tick returns `Ok`.
+/// - The batch CPFP fails after its retries, and both parents are isolated with no news.
+/// - The good parent's own CPFP reaches the mempool.
+/// - The bad parent's own CPFP fails after its retries, so it leaves the pending list and `SpeedupFailed` reports it.
+#[test]
+fn test_cpfp_rejected_script_isolates_bad_parent() {
+    init_trace();
+
+    // Room for the bad parent's CPFP to chain on the good one's without waiting for a block.
+    let settings = rebuild_settings(25);
+    let retry_sleep =
+        std::time::Duration::from_millis(settings.coordinator.retry_interval_seconds * 1000 + 300);
+    let retry_attempts = settings.coordinator.retry_attempts_sending_tx;
+    let setup = TestSetup::new(TestSetupConfig::default()).unwrap();
+    let key_manager = TestKeyManager::new();
+    let coordinator = create_coordinator_with_km(&setup, key_manager.rc(), settings);
+    let coord_storage = get_coord_storage(&setup);
+
+    let funding_utxo = create_funded_speedup_utxo(
+        &setup.bitcoin_client,
+        &key_manager,
+        Network::Regtest,
+        1_000_000,
+    )
+    .unwrap();
+    let (good_tx, good_sd) = create_coordinator_parent_tx(
+        &setup.bitcoin_client,
+        &key_manager,
+        Network::Regtest,
+        200_000,
+    )
+    .unwrap();
+    let (bad_tx, _) = create_coordinator_parent_tx(
+        &setup.bitcoin_client,
+        &key_manager,
+        Network::Regtest,
+        200_000,
+    )
+    .unwrap();
+    let good_txid = good_tx.compute_txid();
+    let bad_txid = bad_tx.compute_txid();
+    // Same outpoint and amount, but a different coordinator key than the one the output is locked to.
+    let wrong_key = key_manager.next_keypair(BitcoinKeyType::P2wpkh).unwrap();
+    let bad_sd = SpeedupData::new(Utxo::new(bad_txid, 0, 200_000, &wrong_key));
+
+    tick_until_ready(&coordinator).unwrap();
+    coordinator.add_funding(funding_utxo).unwrap();
+    coordinator
+        .dispatch_with_speedup(good_tx, good_sd, ctx("good"), None, None)
+        .unwrap();
+    coordinator
+        .dispatch_with_speedup(bad_tx, bad_sd, ctx("bad"), None, None)
+        .unwrap();
+
+    // Tick 1: both parents dispatched and the batch CPFP built, since signing does not check the output script.
+    coordinator.tick().unwrap();
+    let speedups = coord_storage.get_speedups_ordered().unwrap();
+    assert_eq!(speedups.len(), 1, "the batch CPFP must build");
+    let batch_id = speedups[0].txid;
+    assert_eq!(speedups[0].speedup_kind().unwrap().parents().len(), 2);
+
+    // The node rejects the batch CPFP on every attempt until its retries run out. Twice the attempts is the bound.
+    let mut batch_failed = false;
+    for _ in 0..retry_attempts * 2 {
+        std::thread::sleep(retry_sleep);
+        coordinator.tick().unwrap();
+        let batch = coord_storage.get_tx_by_id(batch_id).unwrap().unwrap();
+        if batch.state == TransactionState::Failed {
+            batch_failed = true;
+            break;
+        }
+        assert_eq!(
+            batch.state,
+            TransactionState::ToDispatch,
+            "a rejected batch CPFP with intact inputs must stay queued for a retry"
+        );
+    }
+    assert!(
+        batch_failed,
+        "the batch CPFP must fail once its retries run out"
+    );
+    for txid in [good_txid, bad_txid] {
+        assert!(
+            coord_storage
+                .get_tx_by_id(txid)
+                .unwrap()
+                .unwrap()
+                .is_isolated(),
+            "every parent of the failed batch must be isolated"
+        );
+    }
+    assert!(
+        !coordinator
+            .get_news(None)
+            .unwrap()
+            .coordinator_news
+            .iter()
+            .any(|n| matches!(n, CoordinatorNews::SpeedupFailed { .. })),
+        "a failed batch emits no SpeedupFailed"
+    );
+
+    // Following ticks: the good parent's own CPFP goes through, the bad parent's own CPFP fails after its retries. That
+    // takes one tick plus the attempts; twice that is the bound.
+    let mut reported = false;
+    for _ in 0..(retry_attempts + 1) * 2 {
+        std::thread::sleep(retry_sleep);
+        coordinator.tick().unwrap();
+        let news = coordinator.get_news(None).unwrap().coordinator_news;
+        if news.iter().any(|n| matches!(n, CoordinatorNews::SpeedupFailed { parent_txid, parent_context, .. } if *parent_txid == bad_txid && *parent_context == ctx("bad")))
+        {
+            reported = true;
+            break;
+        }
+    }
+    assert!(
+        reported,
+        "the bad parent must be reported with SpeedupFailed"
+    );
+
+    let news = coordinator.get_news(None).unwrap().coordinator_news;
+    assert!(
+        !news.iter().any(|n| matches!(n, CoordinatorNews::SpeedupFailed { parent_txid, .. } if *parent_txid == good_txid)),
+        "the good parent must not be reported"
+    );
+    let good_cpfp = coord_storage
+        .get_speedups_ordered()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.speedup_kind().unwrap().parents() == [good_txid])
+        .expect("the good parent must have a CPFP of its own");
+    assert_eq!(
+        good_cpfp.state,
+        TransactionState::InMempool,
+        "the good parent's own CPFP must be accepted"
+    );
+    assert!(
+        coord_storage
+            .get_pending_speedup_parents()
+            .unwrap()
+            .is_empty(),
+        "no parent must be left pending"
+    );
+
+    drop(coordinator);
+    drop(coord_storage);
+    setup.end_all().unwrap();
+}
+
+/// A batch CPFP whose build fails isolates its parents instead of aborting the tick. The bad parent's output belongs to a
+/// key the coordinator does not hold, so signing its anchor fails with a protocol builder error. Expected:
+/// - Every tick returns `Ok`.
+/// - The batch build fails, both parents are isolated and stay pending, and no news is emitted for the batch.
+/// - The good parent gets a CPFP of its own, funded by the funding the failed build released.
+/// - The bad parent's CPFP fails alone, so it leaves the pending list and `SpeedupFailed` reports it.
+#[test]
+fn test_cpfp_build_failure_isolates_bad_parent() {
+    init_trace();
+
+    let setup = TestSetup::new(TestSetupConfig::default()).unwrap();
+    let key_manager = TestKeyManager::new();
+    let foreign_key_manager = TestKeyManager::new();
+    // Room for the bad parent's CPFP to chain on the good one's without waiting for a block.
+    let coordinator = create_coordinator_with_km(&setup, key_manager.rc(), rebuild_settings(25));
+    let coord_storage = get_coord_storage(&setup);
+
+    let funding_utxo = create_funded_speedup_utxo(
+        &setup.bitcoin_client,
+        &key_manager,
+        Network::Regtest,
+        1_000_000,
+    )
+    .unwrap();
+    let (good_tx, good_sd) = create_coordinator_parent_tx(
+        &setup.bitcoin_client,
+        &key_manager,
+        Network::Regtest,
+        200_000,
+    )
+    .unwrap();
+    let (bad_tx, bad_sd) = create_coordinator_parent_tx(
+        &setup.bitcoin_client,
+        &foreign_key_manager,
+        Network::Regtest,
+        200_000,
+    )
+    .unwrap();
+    let good_txid = good_tx.compute_txid();
+    let bad_txid = bad_tx.compute_txid();
+
+    tick_until_ready(&coordinator).unwrap();
+    coordinator.add_funding(funding_utxo).unwrap();
+    coordinator
+        .dispatch_with_speedup(good_tx, good_sd, ctx("good"), None, None)
+        .unwrap();
+    coordinator
+        .dispatch_with_speedup(bad_tx, bad_sd, ctx("bad"), None, None)
+        .unwrap();
+
+    // Tick 1: both parents dispatched, the batch CPFP fails to build, both parents are isolated.
+    coordinator.tick().unwrap();
+    assert!(
+        coord_storage.get_speedups_ordered().unwrap().is_empty(),
+        "the failed batch build must not save a CPFP"
+    );
+    let pending: Vec<_> = coord_storage
+        .get_pending_speedup_parents()
+        .unwrap()
+        .iter()
+        .map(|p| (p.txid, p.is_isolated()))
+        .collect();
+    assert_eq!(
+        pending,
+        vec![(good_txid, true), (bad_txid, true)],
+        "both parents must stay pending, isolated, in their order"
+    );
+    assert!(
+        coordinator
+            .get_news(None)
+            .unwrap()
+            .coordinator_news
+            .is_empty(),
+        "a failed batch emits no news"
+    );
+
+    // Following ticks: the good parent gets its own CPFP, then the bad parent fails alone. That takes 2 ticks, one to
+    // build the good parent's CPFP and one to send it and fail the bad parent's build; twice that is the bound.
+    let mut reported = false;
+    for _ in 0..2 * 2 {
+        coordinator.tick().unwrap();
+        let news = coordinator.get_news(None).unwrap().coordinator_news;
+        if news.iter().any(|n| matches!(n, CoordinatorNews::SpeedupFailed { parent_txid, parent_context, .. } if *parent_txid == bad_txid && *parent_context == ctx("bad")))
+        {
+            reported = true;
+            break;
+        }
+    }
+    assert!(
+        reported,
+        "the bad parent must be reported with SpeedupFailed"
+    );
+
+    let speedups = coord_storage.get_speedups_ordered().unwrap();
+    assert_eq!(speedups.len(), 1, "only the good parent's CPFP must exist");
+    assert_eq!(
+        speedups[0].speedup_kind().unwrap().parents(),
+        &[good_txid],
+        "the CPFP must cover only the good parent"
+    );
+    assert!(
+        coord_storage
+            .get_pending_speedup_parents()
+            .unwrap()
+            .is_empty(),
+        "no parent must be left pending"
+    );
+
+    drop(coordinator);
+    drop(coord_storage);
+    setup.end_all().unwrap();
+}
 
 /// Registering a parent with speedup but without calling `add_funding` causes
 /// the coordinator to emit `FundingNotAvailable` news on the dispatch tick.

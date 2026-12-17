@@ -315,20 +315,24 @@ impl SpeedupEngine {
             self.ctx.fee_manager.chain_fee_diff(fee_rate, &unconfirmed);
 
         // Build the boost. RBF reuses the replaced tx's funding inputs.
-        let Some(SpeedupBuildResult {
+        let SpeedupBuildResult {
             tx: new_tx,
             fee: fee_paid,
             capped,
             funding_inputs: build_funding_inputs,
-        }) = self.build_speedup(
+        } = match self.build_speedup(
             &parent_entries,
             rbf_initial_inputs,
             next_bump,
             fee_rate,
             chain_diff_fee,
-        )?
-        else {
-            return Ok(());
+        ) {
+            Ok(Some(result)) => result,
+            Ok(None) => return Ok(()),
+            Err(BitcoinCoordinatorError::ProtocolBuilderError(e)) => {
+                return self.handle_failed_boost(last_txid, &parent_entries, &e.to_string());
+            }
+            Err(e) => return Err(e),
         };
 
         // Build succeeded: persist the boost as `ToDispatch` and register with the monitor.
@@ -426,8 +430,15 @@ impl SpeedupEngine {
             self.ctx.fee_manager.chain_fee_diff(fee_rate, &unconfirmed);
         let bump_fee = self.ctx.fee_manager.base_fee_multiplier();
 
+        // An isolated parent at the front is built alone. Otherwise batch the parents that are not isolated; isolated
+        // ones further back wait for their turn at the front.
+        let candidates: Vec<CoordinatedTx> = match parents.first() {
+            Some(first) if first.is_isolated() => vec![first.clone()],
+            _ => parents.iter().filter(|p| !p.is_isolated()).cloned().collect(),
+        };
+
         // Take only the first batch: one CPFP per tick.
-        let mut batches = self.ctx.dispatcher.batch_by_weight(&parents, 1);
+        let mut batches = self.ctx.dispatcher.batch_by_weight(&candidates, 1);
         let weight_batch = match batches.pop() {
             Some(b) => b,
             None => return Ok(()),
@@ -457,8 +468,8 @@ impl SpeedupEngine {
         let parent_entries: Vec<(SpeedupData, usize)> = batch
             .iter()
             .filter_map(|p| {
-                if let TxKind::NeedsSpeedup(ref sd) = p.kind {
-                    Some((sd.clone(), p.tx.vsize()))
+                if let TxKind::NeedsSpeedup { ref data, .. } = p.kind {
+                    Some((data.clone(), p.tx.vsize()))
                 } else {
                     None
                 }
@@ -467,22 +478,27 @@ impl SpeedupEngine {
         if parent_entries.is_empty() {
             return Ok(());
         }
-        // Build the CPFP. Short-circuit if the fee would exceed available funding.
-
-        let Some(SpeedupBuildResult {
+        // Build the CPFP. Short-circuit if the fee would exceed available funding. A protocol builder error is about these
+        // parents, not the coordinator, so it is handled here instead of aborting the tick.
+        let SpeedupBuildResult {
             tx: cpfp_tx,
             fee: fee_paid,
             capped,
             funding_inputs: build_funding_inputs,
-        }) = self.build_speedup(
+        } = match self.build_speedup(
             &parent_entries,
             None, // CPFP: build_speedup calls get_funding internally.
             bump_fee,
             fee_rate,
             chain_diff_fee,
-        )?
-        else {
-            return Ok(());
+        ) {
+            Ok(Some(result)) => result,
+            Ok(None) => return Ok(()),
+            Err(BitcoinCoordinatorError::ProtocolBuilderError(e)) => {
+                let ids: Vec<Txid> = batch.iter().map(|p| p.txid).collect();
+                return self.ctx.handle_failed_first_cpfp(&ids, &e.to_string());
+            }
+            Err(e) => return Err(e),
         };
 
         // Build succeeded: remove parents from the pending set and persist the CPFP.
@@ -569,13 +585,12 @@ impl SpeedupEngine {
 
         loop {
             let total_available: u64 = funding_inputs.iter().map(|u| u.amount).sum();
-            let dummy_vsize = ProtocolBuilder {}
-                .speedup_transactions(
+            let dummy_vsize = self
+                .speedup_transactions_or_release(
                     &speedups_data,
-                    funding_inputs.clone(),
-                    &funding_inputs[0].pub_key,
+                    &funding_inputs,
+                    inherited_count,
                     1,
-                    &self.key_manager,
                 )?
                 .vsize();
             if child_vsize == 0 {
@@ -608,12 +623,11 @@ impl SpeedupEngine {
                 return Ok(None);
             }
 
-            let final_tx = ProtocolBuilder {}.speedup_transactions(
+            let final_tx = self.speedup_transactions_or_release(
                 &speedups_data,
-                funding_inputs.clone(),
-                &funding_inputs[0].pub_key,
+                &funding_inputs,
+                inherited_count,
                 fee,
-                &self.key_manager,
             )?;
 
             let final_vsize = final_tx.vsize();
@@ -626,6 +640,72 @@ impl SpeedupEngine {
                 }));
             }
             child_vsize = final_vsize;
+        }
+    }
+
+    /// A boost of the live tip `last_txid` failed to build. `build_speedup` already released its new funding. The tip
+    /// stays live but is never boosted again: its package rate is marked at the cap, so the tip-at-cap check in
+    /// `boost_if_stale` skips it and this runs once per tip. Each protocol parent the boost carried (only an RBF carries
+    /// them) is reported with `SpeedupFailed`. A CPFP boost carries none, so it only logs.
+    fn handle_failed_boost(
+        &self,
+        last_txid: Txid,
+        parent_entries: &[(SpeedupData, usize)],
+        error: &str,
+    ) -> Result<(), BitcoinCoordinatorError> {
+        warn!(
+            "Boost of speedup {} failed to build; it will not be boosted again: {}",
+            last_txid, error
+        );
+        if let Some(mut tip) = self.ctx.storage.get_tx_by_id(last_txid)? {
+            tip.fee_info.package_fee_rate = self.ctx.fee_manager.settings.max_feerate_sat_vb;
+            self.ctx.storage.update_tx(&tip)?;
+        }
+        // `parent_entries` never holds a speedup. It is the `parent_data` the first CPFP stored and every RBF carried over,
+        // i.e. the SpeedupData of the client txs registered with `dispatch_with_speedup`. Its utxo is the anchor output of
+        // that client tx, so `parent_txid` below is always the client tx (never `last_txid`) and the news carries its own
+        // context. A CPFP boost passes an empty `parent_entries`, so it emits no news.
+        for (data, _) in parent_entries {
+            let parent_txid = match (&data.utxo, data.partial_utxo) {
+                (Some(utxo), _) => utxo.txid,
+                (None, Some((txid, _, _))) => txid,
+                (None, None) => continue,
+            };
+            if let Some(parent) = self.ctx.storage.get_tx_by_id(parent_txid)? {
+                self.ctx.storage.add_news(CoordinatorNews::SpeedupFailed {
+                    parent_txid,
+                    parent_context: parent.context.clone(),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Build and sign the speedup tx. On a protocol builder error, release the funding this build marked as spent so the
+    /// next speedup can use it, then return the error. For an RBF the first `inherited_count` inputs stay marked, since
+    /// the predecessor still reserves them.
+    fn speedup_transactions_or_release(
+        &self,
+        speedups_data: &[SpeedupData],
+        funding_inputs: &[Utxo],
+        inherited_count: usize,
+        fee: u64,
+    ) -> Result<Transaction, BitcoinCoordinatorError> {
+        let built = ProtocolBuilder {}.speedup_transactions(
+            speedups_data,
+            funding_inputs.to_vec(),
+            &funding_inputs[0].pub_key,
+            fee,
+            &self.key_manager,
+        );
+        match built {
+            Ok(tx) => Ok(tx),
+            Err(e) => {
+                self.ctx
+                    .funding_manager
+                    .release_marks(&funding_inputs[inherited_count..])?;
+                Err(e.into())
+            }
         }
     }
 

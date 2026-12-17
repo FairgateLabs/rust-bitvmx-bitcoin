@@ -70,7 +70,13 @@ pub enum TxKind {
     Normal,
     /// Parent transaction awaiting CPFP creation. Carries the signing/UTXO
     /// metadata until the coordinator builds a CPFP in the same tick.
-    NeedsSpeedup(SpeedupData),
+    NeedsSpeedup {
+        data: SpeedupData,
+        /// Set when a CPFP covering this parent together with other parents failed (build error or rejected
+        /// after its retries). An isolated parent is always built into a CPFP of its own.
+        #[serde(default)]
+        isolated: bool,
+    },
     Speedup(SpeedupKind),
 }
 
@@ -177,6 +183,12 @@ pub enum CoordinatorNews {
         txid: Txid,
         effective_fee_rate: u64,
         context: String,
+    },
+    /// The coordinator could not speed up `parent_txid`, a tx dispatched with speedup data: its CPFP failed to build, or
+    /// the node kept rejecting it. `parent_txid` stays dispatched without acceleration.
+    SpeedupFailed {
+        parent_txid: Txid,
+        parent_context: String,
     },
     /// A `cancel` request was rejected. Only Normal / NeedsSpeedup txs in `ToDispatch` state are cancellable.
     InvalidCancel {

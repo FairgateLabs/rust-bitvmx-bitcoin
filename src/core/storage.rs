@@ -315,7 +315,7 @@ impl CoordinatorStorage {
                     >= self.settings.max_tracking_confirmations
                 {
                     // NeedsSpeedup parent: protected while a CPFP is still pending or live.
-                    if matches!(tx.kind, TxKind::NeedsSpeedup(_))
+                    if matches!(tx.kind, TxKind::NeedsSpeedup { .. })
                         && (psp.contains(&tx.txid) || live_covered.contains(&tx.txid))
                     {
                         continue;
@@ -481,7 +481,7 @@ impl CoordinatorStorage {
         let mut to_prepend = Vec::with_capacity(parents.len());
         for p in parents {
             if let Some(parent) = self.get_tx_by_id(p)? {
-                if matches!(parent.kind, TxKind::NeedsSpeedup(_)) {
+                if matches!(parent.kind, TxKind::NeedsSpeedup { .. }) {
                     to_prepend.push(p);
                 }
             }
@@ -1373,7 +1373,10 @@ mod tests {
         let txid = random_txid();
         let mut tx = dummy_tx(txid, TransactionState::Finalized);
         let pub_key = crate::test_utils::dummy_pubkey();
-        tx.kind = TxKind::NeedsSpeedup(SpeedupData::new(Utxo::new(txid, 0, 100_000, &pub_key)));
+        tx.kind = TxKind::NeedsSpeedup {
+            data: SpeedupData::new(Utxo::new(txid, 0, 100_000, &pub_key)),
+            isolated: false,
+        };
         tx.settled_block_height = Some(1);
         storage.insert_tx(tx).unwrap();
         storage.add_pending_speedup_parent(txid).unwrap();
@@ -1418,8 +1421,10 @@ mod tests {
         let parent_id = random_txid();
         let mut parent = dummy_tx(parent_id, TransactionState::Finalized);
         let pub_key = crate::test_utils::dummy_pubkey();
-        parent.kind =
-            TxKind::NeedsSpeedup(SpeedupData::new(Utxo::new(parent_id, 0, 100_000, &pub_key)));
+        parent.kind = TxKind::NeedsSpeedup {
+            data: SpeedupData::new(Utxo::new(parent_id, 0, 100_000, &pub_key)),
+            isolated: false,
+        };
         parent.settled_block_height = Some(1);
         storage.insert_tx(parent).unwrap();
 
@@ -1490,12 +1495,18 @@ mod tests {
         // Two NeedsSpeedup parents + one Speedup parent + one missing.
         let np1 = random_txid();
         let mut np1_tx = dummy_tx(np1, TransactionState::Finalized);
-        np1_tx.kind = TxKind::NeedsSpeedup(SpeedupData::new(Utxo::new(np1, 0, 100, &pub_key)));
+        np1_tx.kind = TxKind::NeedsSpeedup {
+            data: SpeedupData::new(Utxo::new(np1, 0, 100, &pub_key)),
+            isolated: false,
+        };
         storage.insert_tx(np1_tx).unwrap();
 
         let np2 = random_txid();
         let mut np2_tx = dummy_tx(np2, TransactionState::Finalized);
-        np2_tx.kind = TxKind::NeedsSpeedup(SpeedupData::new(Utxo::new(np2, 0, 100, &pub_key)));
+        np2_tx.kind = TxKind::NeedsSpeedup {
+            data: SpeedupData::new(Utxo::new(np2, 0, 100, &pub_key)),
+            isolated: false,
+        };
         storage.insert_tx(np2_tx).unwrap();
 
         let p_speedup = random_txid();

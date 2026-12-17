@@ -186,7 +186,10 @@ impl BitcoinCoordinator {
         // a boost (CPFP/RBF) when a speedup-enabled parent is stuck.
         self.register_tx(
             tx,
-            TxKind::NeedsSpeedup(speedup_data),
+            TxKind::NeedsSpeedup {
+                data: speedup_data,
+                isolated: false,
+            },
             context,
             target_block_height,
             confirmation_trigger,
@@ -394,7 +397,7 @@ impl BitcoinCoordinator {
         // Check if the txid is already registered before doing any work. A client tx that settled Failed is registered
         // again from scratch: the new record below replaces the old one. Any other stored record discards the request.
         if let Some(tx) = self.tx_engine.ctx.storage.get_tx_by_id(txid)? {
-            let client_kind = matches!(tx.kind, TxKind::Normal | TxKind::NeedsSpeedup(_));
+            let client_kind = matches!(tx.kind, TxKind::Normal | TxKind::NeedsSpeedup { .. });
             if tx.state == TransactionState::Failed && client_kind {
                 info!("Transaction({}) was Failed; registering it again", txid);
             } else {
@@ -438,7 +441,7 @@ impl BitcoinCoordinator {
             context,
         })?;
 
-        if matches!(kind, TxKind::NeedsSpeedup(_)) {
+        if matches!(kind, TxKind::NeedsSpeedup { .. }) {
             self.tx_engine
                 .ctx
                 .storage
@@ -517,7 +520,7 @@ impl BitcoinCoordinator {
     /// `Ok(())` when the stored tx is eligible for cancel; `Err(reason)` when rejected, with the reason string the
     /// operator will see in the news.
     fn classify_cancel_request(tx: &CoordinatedTx) -> Result<(), String> {
-        if !matches!(tx.kind, TxKind::Normal | TxKind::NeedsSpeedup(_)) {
+        if !matches!(tx.kind, TxKind::Normal | TxKind::NeedsSpeedup { .. }) {
             return Err(format!(
                 "tx kind {:?} is not cancellable (only Normal / NeedsSpeedup)",
                 tx.kind

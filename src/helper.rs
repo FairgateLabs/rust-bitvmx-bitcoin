@@ -59,6 +59,11 @@ impl CoordinatedTx {
         }
     }
 
+    /// True when this is a `NeedsSpeedup` parent isolated after a failed multi-parent CPFP, so it gets a CPFP of its own.
+    pub fn is_isolated(&self) -> bool {
+        matches!(self.kind, TxKind::NeedsSpeedup { isolated: true, .. })
+    }
+
     /// Mutable variant of `speedup_kind`.
     pub fn speedup_kind_mut(&mut self) -> Result<&mut SpeedupKind, BitcoinCoordinatorError> {
         let txid = self.txid;

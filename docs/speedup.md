@@ -90,6 +90,16 @@ When an RBF is dispatched, its predecessor gets `replaced_by` set so the funding
 
 This holds for a CPFP-of-CPFP chain and for an RBF over the batch, and it keeps each disappeared parent's guard window independent: the rebuild never waits on a second absent parent. The healthy parents of the batch do wait while the dead parent is still inside its guard window, up to `finality` blocks. Until the dead parent settles `Failed`, the batch CPFP stays `ToDispatch` (held by the parent gate), and by I2 no other speedup is built meanwhile. This is deliberate: if the reorg reverts, the parent re-confirms, the CPFP is sent as built, and no funding is lost.
 
+## A CPFP that fails to build or is rejected
+
+A first CPFP can fail because of one of its parents: its build fails (any protocol builder error), or it builds but the node keeps rejecting it with every input intact until its retries run out. The coordinator cannot tell which parent caused it, so it isolates them instead of dropping the batch.
+
+- A failed build never aborts the tick. The funding it marked as spent is released.
+- A failed CPFP with several parents: each parent is marked `isolated` (in `TxKind::NeedsSpeedup`) and kept at the front of the pending list.
+- `create_cpfp_batch` builds an isolated parent alone, as a normal one-parent CPFP with normal retries. Non-isolated parents keep batching together.
+- A failed CPFP with one parent: that parent is the cause. It leaves the pending list, stays dispatched without acceleration, and `SpeedupFailed { parent_txid, parent_context }` reports it.
+- A boost that fails to build releases its new funding, reports the protocol parents it carried (only an RBF carries them) with `SpeedupFailed`, and its tip is never boosted again.
+
 ## Fee model
 
 Speedup fees use a plain package-rate model. The fee covers the combined virtual size of the parents and the child at the chosen rate:
