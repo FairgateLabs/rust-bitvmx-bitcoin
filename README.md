@@ -34,10 +34,10 @@ The coordinator is composed of small, focused components wired together inside `
 | `SpeedupEngine` | Builds CPFP/RBF speedups for stuck parents. |
 | `Dispatcher` | Validates and broadcasts txs through the RPC. |
 | `FeeManager` | Computes fee rates and speedup fees. |
-| `FundingManager` | Tracks the spendable funding UTXO. |
+| `FundingManager` | Tracks the spendable funding UTXOs of each funding channel. |
 | `CoordinatorStorage` | Persists `CoordinatedTx` records and news. |
 
-Each call to `tick()` runs one pass: it advances the monitor, reviews in-flight transactions, dispatches anything ready, and schedules speedups for parents that need them. Build/save of a new speedup happens in one tick and the broadcast happens in the next, with at most one pre-built speedup in flight at a time.
+Each call to `tick()` runs one pass: it advances the monitor, reviews in-flight transactions, dispatches anything ready, and schedules speedups for parents that need them. Build/save of a new speedup happens in one tick and the broadcast happens in the next, with at most one pre-built speedup per funding channel in flight at a time.
 
 See [`docs/architecture.md`](docs/architecture.md) for the full tick pipeline and component diagram, and [`docs/design.md`](docs/design.md) for the invariants behind the build/dispatch split.
 
@@ -59,6 +59,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full tick pipeline an
 
 > 💡 **A parent that cannot be sped up.** When a batch CPFP fails to build or is rejected, each parent gets a CPFP of its own. A parent whose own CPFP fails is reported with `SpeedupFailed` and stays dispatched without acceleration.
 
+> 💡 **Funding channels.** Funding is split into named channels, each an independent funding chain with its own CPFPs and boosts. `add_funding` and `dispatch_with_speedup` (and `dispatch` with speedup data) use `DEFAULT_FUNDING_CHANNEL` (`"default"`). `add_funding_to_channel` and `dispatch_with_speedup_on_channel` take any other name. A parent's speedups spend only its own channel's funding: a channel with no funding waits with `FundingNotAvailable { channel }` even if another channel has some. A UTXO belongs to one channel only. Registering it again, in any channel, is refused with `DuplicateFundingUtxo`. Channels separate funding, not transactions: parents already linked on-chain still share a mempool cluster.
+
 > ⚠️ **`cancel` only works pre-dispatch.** Only `Normal` / `NeedsSpeedup` txs still in `ToDispatch` and never broadcast are cancellable. Once a tx has been broadcast (`InMempool` / `Confirmed` / `Finalized` / `Failed`, or back in `ToDispatch` after a broadcast), or if the txid is internal (Speedup) or a funding UTXO, the request is refused and a news item is emitted. A txid the coordinator does not know under the given context (for example one registered only through `monitor`, or one it tracks under another context) is passed to the monitor's cancel, and the coordinator's own record is left untouched.
 
 > ⚠️ **A txid can be registered only once while it is live.** A `dispatch*` call for a txid the coordinator still stores is discarded with a warning log, except when that tx settled `Failed`: then it is registered again from scratch (state `ToDispatch`, full retry budget).
@@ -74,9 +76,11 @@ The `BitcoinCoordinator` struct exposes the following methods:
 | `tick` | Periodic processing: advance the monitor, review and dispatch active txs. |
 | `dispatch` | Dispatch a tx with optional speedup support. |
 | `dispatch_without_speedup` | Dispatch a plain tx with optional stuck-in-mempool detection. |
-| `dispatch_with_speedup` | Dispatch a tx and enable CPFP/RBF speedups. |
+| `dispatch_with_speedup` | Dispatch a tx and enable CPFP/RBF speedups, paid from the default funding channel. |
+| `dispatch_with_speedup_on_channel` | Same, paid from the given funding channel. |
 | `cancel` | Takes monitoring targets and their context. Transaction targets: cancel monitoring + storage for txs still in `ToDispatch` and never broadcast (refused once broadcast). Unknown txids and other targets are forwarded to the monitor. |
-| `add_funding` | Register a funding UTXO available for future speedups. |
+| `add_funding` | Register a funding UTXO in the default funding channel, available for future speedups. |
+| `add_funding_to_channel` | Same, in the given funding channel. |
 | `get_transaction` | Query the on-chain / mempool status of a tx. `InMempool` is only reported for txs the coordinator dispatched. |
 | `get_block` | Fetch a block by height and hash. `None` when the block is above the indexed height or was replaced by a reorg. |
 | `get_news` | Retrieve unacknowledged monitor and coordinator news. `max_keys` limits the monitor news to the first `max_keys` transactions and block heights (`None` for all). |
@@ -171,7 +175,7 @@ The main groups are:
 - `dispatcher`: maximum allowed transaction weight.
 - `fee`: minimum, maximum, and base fee multipliers used by `FeeManager`. The `max_feerate_sat_vb` ceiling bounds the speedup PACKAGE effective fee rate (parents + child together), not the child transaction alone.
 - `speedup`: maximum unconfirmed ancestors of a speedup package, resend spacing, and bump-fee percentage.
-- `funding`: minimum sat amount required for a funding UTXO.
+- `funding`: minimum sat amount required for a funding UTXO. Set it high enough to pay at least one CPFP (one parent plus the CPFP) at the highest fee rate you expect.
 - `storage`: how long settled txs are tracked before eviction.
 - `monitor`: `finality` (the `Finalized` depth and the fail-guard window), max confirmations to track, and indexer settings (forwarded to `bitvmx-transaction-monitor`).
 

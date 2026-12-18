@@ -64,6 +64,15 @@ impl CoordinatedTx {
         matches!(self.kind, TxKind::NeedsSpeedup { isolated: true, .. })
     }
 
+    /// The funding channel of a speedup, or of a `NeedsSpeedup` parent waiting for one. `None` for a normal tx.
+    pub fn funding_channel(&self) -> Option<&str> {
+        match &self.kind {
+            TxKind::NeedsSpeedup { channel, .. } => Some(channel),
+            TxKind::Speedup(k) => Some(&k.context().channel),
+            TxKind::Normal => None,
+        }
+    }
+
     /// Mutable variant of `speedup_kind`.
     pub fn speedup_kind_mut(&mut self) -> Result<&mut SpeedupKind, BitcoinCoordinatorError> {
         let txid = self.txid;
@@ -262,7 +271,7 @@ pub fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use crate::test_utils::dummy_pubkey;
-    use crate::types::FeeInfo;
+    use crate::types::{FeeInfo, DEFAULT_FUNDING_CHANNEL};
     use crate::types::{SpeedupContext, SpeedupKind};
     use crate::{
         core::dispatcher::DispatchOutcome,
@@ -351,9 +360,23 @@ mod tests {
 
     #[test]
     fn test_speedup_kind_helpers() {
-        // Normal tx returns Err for both variants.
+        // Normal tx returns Err for both variants, and has no funding channel.
         let normal = normal_coordinated_tx(1);
         assert!(normal.speedup_kind().is_err());
+        assert_eq!(normal.funding_channel(), None);
+
+        // A NeedsSpeedup parent and a speedup report their funding channel.
+        let mut parent = normal_coordinated_tx(6);
+        parent.kind = TxKind::NeedsSpeedup {
+            data: SpeedupData::new(Utxo::new(parent.txid, 0, 1_000, &dummy_pubkey())),
+            isolated: false,
+            channel: "a".to_string(),
+        };
+        assert_eq!(parent.funding_channel(), Some("a"));
+        assert_eq!(
+            cpfp_coordinated_tx(7, 1).funding_channel(),
+            Some(crate::types::DEFAULT_FUNDING_CHANNEL)
+        );
 
         let mut normal_mut = normal_coordinated_tx(2);
         assert!(normal_mut.speedup_kind_mut().is_err());
@@ -394,6 +417,7 @@ mod tests {
             bump_fee_used: 1.0,
             parent_data: vec![],
             spent: false,
+            channel: DEFAULT_FUNDING_CHANNEL.to_string(),
         };
 
         // First CPFP carries its protocol parents' data -> NOT a boost.

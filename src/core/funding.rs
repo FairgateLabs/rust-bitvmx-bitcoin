@@ -11,18 +11,24 @@ use crate::{
 
 /// Storage operations the funding manager needs.
 pub trait FundingStorage {
-    /// Read every funding-queue record in insertion order.
+    /// Read every funding-queue record in insertion order, across all channels.
     fn read_funding_records(&self) -> Result<Vec<FundingData>, BitcoinCoordinatorError>;
 
-    /// Append a new funding record with `spent = false`, keyed by the UTXO's `OutPoint`.
-    fn append_funding(&self, utxo: Utxo) -> Result<(), BitcoinCoordinatorError>;
+    /// The funding-queue record of `outpoint`, if any, in any channel.
+    fn get_funding_record(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<Option<FundingData>, BitcoinCoordinatorError>;
+
+    /// Append a new funding record of `channel` with `spent = false`, keyed by the UTXO's `OutPoint`.
+    fn append_funding(&self, utxo: Utxo, channel: &str) -> Result<(), BitcoinCoordinatorError>;
 
     /// Toggle the spent flag. Resolves `outpoint` to a funding-queue record, or failing that to a live
     /// chain-tip speedup's `SpeedupContext.spent`.
     fn set_spent(&self, outpoint: OutPoint, spent: bool) -> Result<(), BitcoinCoordinatorError>;
 
-    /// Remove every funding record.
-    fn clear_funding_records(&self) -> Result<(), BitcoinCoordinatorError>;
+    /// Remove every funding record of `channel`, or of every channel when `channel` is `None`.
+    fn clear_funding_records(&self, channel: Option<&str>) -> Result<(), BitcoinCoordinatorError>;
 
     /// On finalization of the speedup, replace every funding record whose outpoint matches one of the speedup's
     /// `funding_inputs` with a single new funding record holding the speedup's change output.
@@ -39,29 +45,50 @@ impl FundingManager {
         Self { settings, storage }
     }
 
-    /// Validate `utxo` and append it as an unspent funding record.
+    /// Validate `utxo` and append it as an unspent funding record of `channel`. A UTXO already registered, in any channel,
+    /// is ignored with `DuplicateFundingUtxo`.
     pub fn set_funding(
         &self,
         utxo: Utxo,
+        channel: &str,
     ) -> Result<Option<CoordinatorNews>, BitcoinCoordinatorError> {
-        match self.validate(&utxo) {
-            Ok(()) => {
-                self.storage.append_funding(utxo)?;
-                Ok(None)
-            }
-            Err(news) => {
-                warn!("FundingManager: invalid funding utxo: {:?}", utxo);
-                Ok(Some(news))
-            }
+        if let Err(news) = self.validate(&utxo) {
+            warn!("FundingManager: invalid funding utxo: {:?}", utxo);
+            return Ok(Some(news));
         }
+        let outpoint = OutPoint::new(utxo.txid, utxo.vout);
+        if let Some(existing) = self.storage.get_funding_record(&outpoint)? {
+            warn!(
+                "FundingManager: funding utxo {} already registered in channel {}; ignored",
+                outpoint, existing.channel
+            );
+            return Ok(Some(CoordinatorNews::DuplicateFundingUtxo {
+                txid: outpoint.txid,
+                vout: outpoint.vout,
+                channel: existing.channel,
+            }));
+        }
+        self.storage.append_funding(utxo, channel)?;
+        Ok(None)
     }
 
+    /// Remove the funding records of every channel.
     pub fn clear_funding(&self) -> Result<(), BitcoinCoordinatorError> {
-        self.storage.clear_funding_records()
+        self.storage.clear_funding_records(None)
     }
 
-    pub fn has_funding(&self) -> Result<bool, BitcoinCoordinatorError> {
-        Ok(!self.storage.read_funding_records()?.is_empty())
+    /// Remove the funding records of `channel` only.
+    pub fn clear_funding_channel(&self, channel: &str) -> Result<(), BitcoinCoordinatorError> {
+        self.storage.clear_funding_records(Some(channel))
+    }
+
+    /// True when `channel` has any funding record, spent or not.
+    pub fn has_funding(&self, channel: &str) -> Result<bool, BitcoinCoordinatorError> {
+        Ok(self
+            .storage
+            .read_funding_records()?
+            .iter()
+            .any(|r| r.channel == channel))
     }
 
     /// True when any record in the funding queue comes from `txid`.
@@ -73,19 +100,24 @@ impl FundingManager {
             .any(|r| r.utxo.txid == txid))
     }
 
-    /// First-call. Returns the chosen UTXO and a boolean. The bool is `true` for Speedup-kind
+    /// First-call. Returns the chosen UTXO of `channel` and a boolean. The bool is `true` for Speedup-kind
     /// records and `false` for plain Funding-kind records. This is because combine is only valid
-    ///  when the primary is Speedup-kind.
+    ///  when the primary is Speedup-kind. Other channels are never looked at.
     ///
-    /// - Pass 1: latest live speedup in SpeedupList that is not being replaced and not already spent.
-    /// - Pass 2: first unspent record in the funding queue. `is_speedup` reflects `from_speedup`.
-    /// - `None`: no funding available.
+    /// - Pass 1: latest live speedup of `channel` in SpeedupList that is not being replaced and not already spent.
+    /// - Pass 2: first unspent record of `channel` in the funding queue. `is_speedup` reflects `from_speedup`.
+    /// - `None`: no funding available in `channel`.
     pub fn get_funding(
         &self,
         speedups: &[CoordinatedTx],
+        channel: &str,
     ) -> Result<Option<(Utxo, bool)>, BitcoinCoordinatorError> {
-        // Pass 1: live unspent chain tip from SpeedupList.
-        for tx in speedups.iter().rev() {
+        // Pass 1: live unspent chain tip of this channel from SpeedupList.
+        for tx in speedups
+            .iter()
+            .rev()
+            .filter(|t| t.funding_channel() == Some(channel))
+        {
             if !matches!(
                 tx.state,
                 TransactionState::InMempool
@@ -104,10 +136,10 @@ impl FundingManager {
             return Ok(Some((utxo, true)));
         }
 
-        // Pass 2: first unspent record in the funding queue. A user-provided UTXO (`from_speedup =
+        // Pass 2: first unspent record of this channel in the funding queue. A user-provided UTXO (`from_speedup =
         // false`) or a finalized speedup's change moved in by `replace_funding_on_finalize` (`true`).
         for record in self.storage.read_funding_records()? {
-            if record.spent {
+            if record.spent || record.channel != channel {
                 continue;
             }
             let utxo = record.utxo;
@@ -121,10 +153,14 @@ impl FundingManager {
     }
 
     /// Second-call when the primary alone cannot cover fee + dust. Returns the next unspent user-provided
-    /// funding record (never a speedup-derived one) and marks it spent. Does not auto-release on `None`.
-    pub fn get_combine_funding(&self) -> Result<Option<Utxo>, BitcoinCoordinatorError> {
+    /// funding record of `channel` (never a speedup-derived one, never another channel's) and marks it spent.
+    /// Does not auto-release on `None`.
+    pub fn get_combine_funding(
+        &self,
+        channel: &str,
+    ) -> Result<Option<Utxo>, BitcoinCoordinatorError> {
         for record in self.storage.read_funding_records()? {
-            if record.from_speedup || record.spent {
+            if record.from_speedup || record.spent || record.channel != channel {
                 continue;
             }
             let utxo = record.utxo;
@@ -180,7 +216,7 @@ mod tests {
         config::configs::{CoordinatorStorageSettings, FundingSettings},
         core::storage::CoordinatorStorage,
         test_utils::{utxo, StorageTestConfig},
-        types::{FeeInfo, SpeedupContext, SpeedupKind, TxKind},
+        types::{FeeInfo, SpeedupContext, SpeedupKind, TxKind, DEFAULT_FUNDING_CHANNEL},
     };
     use bitcoin::{
         absolute::LockTime,
@@ -190,6 +226,7 @@ mod tests {
     };
 
     const MIN: u64 = 10_000;
+    const CH: &str = DEFAULT_FUNDING_CHANNEL;
 
     // -----------------------------------------------------------------
     // Helpers
@@ -212,7 +249,15 @@ mod tests {
     }
 
     fn get_funding(mgr: &FundingManager, storage: &CoordinatorStorage) -> Option<(Utxo, bool)> {
-        mgr.get_funding(storage.get_speedups_ordered().unwrap().as_slice())
+        get_funding_in(mgr, storage, CH)
+    }
+
+    fn get_funding_in(
+        mgr: &FundingManager,
+        storage: &CoordinatorStorage,
+        channel: &str,
+    ) -> Option<(Utxo, bool)> {
+        mgr.get_funding(storage.get_speedups_ordered().unwrap().as_slice(), channel)
             .unwrap()
     }
 
@@ -225,6 +270,16 @@ mod tests {
         state: TransactionState,
         funding_input: Utxo,
         change_sats: u64,
+    ) -> CoordinatedTx {
+        speedup_tx_in(seed, state, funding_input, change_sats, CH)
+    }
+
+    fn speedup_tx_in(
+        seed: u8,
+        state: TransactionState,
+        funding_input: Utxo,
+        change_sats: u64,
+        channel: &str,
     ) -> CoordinatedTx {
         let txid = det_txid(seed);
         let tx = Transaction {
@@ -247,6 +302,7 @@ mod tests {
                     bump_fee_used: 1.0,
                     parent_data: vec![],
                     spent: false,
+                    channel: channel.to_string(),
                 },
             }),
             state,
@@ -295,17 +351,17 @@ mod tests {
         let (mgr, storage) = make_manager();
 
         // Below-min is rejected with news; nothing is stored.
-        let news = mgr.set_funding(utxo(MIN - 1)).unwrap();
+        let news = mgr.set_funding(utxo(MIN - 1), CH).unwrap();
         assert!(matches!(
             news,
             Some(CoordinatorNews::InvalidFundingUtxo { .. })
         ));
-        assert!(!mgr.has_funding().unwrap());
+        assert!(!mgr.has_funding(CH).unwrap());
 
         // Two valid UTXOs are stored in insertion order.
-        mgr.set_funding(utxo(MIN * 5)).unwrap();
-        mgr.set_funding(utxo(MIN * 3)).unwrap();
-        assert!(mgr.has_funding().unwrap());
+        mgr.set_funding(utxo(MIN * 5), CH).unwrap();
+        mgr.set_funding(utxo(MIN * 3), CH).unwrap();
+        assert!(mgr.has_funding(CH).unwrap());
 
         // Pass 2 returns the first UTXO and marks it spent; queue order is preserved.
         let (first, is_speedup) = get_funding(&mgr, &storage).unwrap();
@@ -323,9 +379,9 @@ mod tests {
 
         // clear_funding wipes the queue; new funding can be added afterwards.
         mgr.clear_funding().unwrap();
-        assert!(!mgr.has_funding().unwrap());
-        mgr.set_funding(utxo(MIN * 2)).unwrap();
-        assert!(mgr.has_funding().unwrap());
+        assert!(!mgr.has_funding(CH).unwrap());
+        mgr.set_funding(utxo(MIN * 2), CH).unwrap();
+        assert!(mgr.has_funding(CH).unwrap());
     }
 
     // A live InMempool speedup (chain-tip) is always preferred over the user-provided queue.
@@ -336,7 +392,7 @@ mod tests {
         let (mgr, storage) = make_manager();
 
         let q = utxo(MIN * 10);
-        mgr.set_funding(q.clone()).unwrap();
+        mgr.set_funding(q.clone(), CH).unwrap();
 
         // A ToDispatch speedup is NOT live. Pass 1 must skip it and return the queue.
         let s_pending = speedup_tx(0, TransactionState::ToDispatch, q.clone(), MIN * 9);
@@ -398,7 +454,7 @@ mod tests {
 
         // Round 1: fresh start, no speedups. Pass 2 returns the user's queue UTXO.
         let q1_amount = MIN * 100;
-        mgr.set_funding(utxo(q1_amount)).unwrap();
+        mgr.set_funding(utxo(q1_amount), CH).unwrap();
         let (q1, is_speedup) = get_funding(&mgr, &storage).unwrap();
         assert!(!is_speedup);
         assert_eq!(q1.amount, q1_amount);
@@ -469,11 +525,11 @@ mod tests {
 
         // A sub-minimum leftover enters the queue directly.
         let leftover = utxo(MIN / 2);
-        storage.append_funding(leftover.clone()).unwrap();
+        storage.append_funding(leftover.clone(), CH).unwrap();
 
         // A proper second UTXO from the user.
         let q2 = utxo(MIN * 5);
-        mgr.set_funding(q2.clone()).unwrap();
+        mgr.set_funding(q2.clone(), CH).unwrap();
 
         // get_funding returns the leftover (first unspent in queue).
         let (primary, is_speedup) = get_funding(&mgr, &storage).unwrap();
@@ -483,7 +539,7 @@ mod tests {
         assert!(!funding_spent(&storage, q2.txid));
 
         // get_combine_funding skips the already-spent leftover via the spent filter and returns Q2.
-        let secondary = mgr.get_combine_funding().unwrap().unwrap();
+        let secondary = mgr.get_combine_funding(CH).unwrap().unwrap();
         assert_eq!(secondary.txid, q2.txid);
         assert!(funding_spent(&storage, q2.txid));
 
@@ -494,10 +550,10 @@ mod tests {
 
         // With only one UTXO in the queue, combine returns None and DOES NOT release.
         mgr.clear_funding().unwrap();
-        mgr.set_funding(utxo(MIN * 3)).unwrap();
+        mgr.set_funding(utxo(MIN * 3), CH).unwrap();
         let (sole, is_speedup) = get_funding(&mgr, &storage).unwrap();
         assert!(!is_speedup);
-        let combine = mgr.get_combine_funding().unwrap();
+        let combine = mgr.get_combine_funding(CH).unwrap();
         assert!(
             combine.is_none(),
             "no second entry means no combine partner"
@@ -518,7 +574,7 @@ mod tests {
     fn test_failed_build_releases_funding() {
         let (mgr, storage) = make_manager();
 
-        mgr.set_funding(utxo(MIN * 4)).unwrap();
+        mgr.set_funding(utxo(MIN * 4), CH).unwrap();
         let (claimed, is_speedup) = get_funding(&mgr, &storage).unwrap();
         assert!(!is_speedup);
         assert!(funding_spent(&storage, claimed.txid));
@@ -558,7 +614,7 @@ mod tests {
         // A prior speedup's change is already in the funding queue, spent because S1
         // already consumed it when S1 was originally built.
         let s_prev_change = utxo(MIN * 50);
-        storage.append_funding(s_prev_change.clone()).unwrap();
+        storage.append_funding(s_prev_change.clone(), CH).unwrap();
         storage
             .set_spent(OutPoint::new(s_prev_change.txid, s_prev_change.vout), true)
             .unwrap();
@@ -575,7 +631,7 @@ mod tests {
 
         // Q2: fresh user-provided queue UTXO.
         let q2 = utxo(MIN * 20);
-        mgr.set_funding(q2.clone()).unwrap();
+        mgr.set_funding(q2.clone(), CH).unwrap();
 
         // Pass 1: S1's chain-tip change is returned; S1.context.spent is set.
         let (chain_tip, is_speedup) = get_funding(&mgr, &storage).unwrap();
@@ -585,7 +641,7 @@ mod tests {
         assert!(speedup_spent(&storage, s1.txid));
 
         // s_prev_change is already spent → skipped. Q2 is the combine partner.
-        let secondary = mgr.get_combine_funding().unwrap().unwrap();
+        let secondary = mgr.get_combine_funding(CH).unwrap().unwrap();
         assert_eq!(secondary.txid, q2.txid);
         assert!(funding_spent(&storage, q2.txid));
 
@@ -641,5 +697,161 @@ mod tests {
             "S2 was never claimed; spent stays false"
         );
         assert_eq!(final_records[0].utxo.amount, s2_change_sats);
+    }
+
+    // Two channels share one queue but never each other's funding. An unknown channel and an empty one behave the same
+    // (no funding). Pass 2 and combine skip other channels' records even when they come first. Pass 1 only takes the tip
+    // of its own channel. A finalized speedup's change goes back into the queue in the speedup's channel.
+    #[test]
+    fn test_channels_are_isolated() {
+        let (mgr, storage) = make_manager();
+        let (a, b) = ("a", "b");
+
+        let qa = utxo(MIN * 10);
+        let qb = utxo(MIN * 20);
+        let qa2 = utxo(MIN * 11);
+        mgr.set_funding(qa.clone(), a).unwrap();
+        mgr.set_funding(qb.clone(), b).unwrap();
+        mgr.set_funding(qa2.clone(), a).unwrap();
+        assert!(mgr.has_funding(a).unwrap());
+        assert!(mgr.has_funding(b).unwrap());
+        assert!(!mgr.has_funding(CH).unwrap());
+        assert!(!mgr.has_funding("never-created").unwrap());
+
+        // The default channel and an unknown channel have nothing, though other channels do.
+        assert!(get_funding_in(&mgr, &storage, CH).is_none());
+        assert!(get_funding_in(&mgr, &storage, "never-created").is_none());
+
+        // Channel b skips qa, which is first in the queue but in channel a. Combine for b finds no other b record.
+        let (got, is_speedup) = get_funding_in(&mgr, &storage, b).unwrap();
+        assert!(!is_speedup);
+        assert_eq!(got.txid, qb.txid);
+        assert!(!funding_spent(&storage, qa.txid));
+        assert!(mgr.get_combine_funding(b).unwrap().is_none());
+        assert!(!funding_spent(&storage, qa2.txid));
+
+        // Channel a takes its own records in order: qa as primary, qa2 as combine partner.
+        let (got, _) = get_funding_in(&mgr, &storage, a).unwrap();
+        assert_eq!(got.txid, qa.txid);
+        assert_eq!(mgr.get_combine_funding(a).unwrap().unwrap().txid, qa2.txid);
+        mgr.release_marks(&[qa.clone(), qa2.clone(), qb.clone()])
+            .unwrap();
+
+        // A live speedup of channel a is the tip of channel a only. Channel b still gets its queue record.
+        let sa = speedup_tx_in(1, TransactionState::InMempool, qa.clone(), MIN * 9, a);
+        storage.insert_speedup(sa.clone()).unwrap();
+        let (got, is_speedup) = get_funding_in(&mgr, &storage, b).unwrap();
+        assert!(!is_speedup);
+        assert_eq!(got.txid, qb.txid);
+        assert!(!speedup_spent(&storage, sa.txid));
+        let (got, is_speedup) = get_funding_in(&mgr, &storage, a).unwrap();
+        assert!(is_speedup);
+        assert_eq!(got.txid, sa.txid);
+
+        // sa finalizes: qa is replaced, at its position, by sa's change, which stays in channel a. Channel b is untouched.
+        let mut sa_final = storage.get_tx_by_id(sa.txid).unwrap().unwrap();
+        sa_final.state = TransactionState::Finalized;
+        storage.update_tx(&sa_final).unwrap();
+        mgr.replace_on_finalize(sa.txid).unwrap();
+        let records = storage.read_funding_records().unwrap();
+        let summary: Vec<(Txid, &str)> = records
+            .iter()
+            .map(|r| (r.utxo.txid, r.channel.as_str()))
+            .collect();
+        assert_eq!(summary, vec![(sa.txid, a), (qb.txid, b), (qa2.txid, a)]);
+        assert!(records[0].from_speedup);
+        assert!(records[0].spent, "sa's change was already claimed");
+    }
+
+    // A UTXO already registered is never stored again, in its own channel or another: the record keeps its channel and
+    // its spent flag. The amount check comes first. Another output of the same funding tx is a different UTXO.
+    #[test]
+    fn test_duplicate_funding_utxo_is_rejected() {
+        let (mgr, storage) = make_manager();
+        let (a, b) = ("a", "b");
+
+        let q = utxo(MIN * 5);
+        assert!(mgr.set_funding(q.clone(), a).unwrap().is_none());
+        let (claimed, _) = get_funding_in(&mgr, &storage, a).unwrap();
+        assert_eq!(claimed.txid, q.txid);
+
+        let duplicate = CoordinatorNews::DuplicateFundingUtxo {
+            txid: q.txid,
+            vout: q.vout,
+            channel: a.to_string(),
+        };
+        // Same channel: rejected, spent is not reset.
+        assert_eq!(
+            mgr.set_funding(q.clone(), a).unwrap(),
+            Some(duplicate.clone())
+        );
+        assert!(funding_spent(&storage, q.txid));
+        // Other channel: rejected, the news names the channel it already belongs to, and the record does not move.
+        assert_eq!(mgr.set_funding(q.clone(), b).unwrap(), Some(duplicate));
+        assert!(!mgr.has_funding(b).unwrap());
+        let record = storage
+            .get_funding_record(&OutPoint::new(q.txid, q.vout))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.channel, a);
+        assert!(record.spent);
+
+        // A below-minimum UTXO is rejected for its amount, every time, and never stored.
+        for _ in 0..2 {
+            assert!(matches!(
+                mgr.set_funding(utxo(MIN - 1), b).unwrap(),
+                Some(CoordinatorNews::InvalidFundingUtxo { .. })
+            ));
+        }
+
+        // Another output of the same funding tx is accepted, in any channel.
+        let other_vout = Utxo::new(q.txid, 1, MIN * 5, &q.pub_key);
+        assert!(mgr.set_funding(other_vout, b).unwrap().is_none());
+        assert!(mgr.has_funding(b).unwrap());
+        assert_eq!(storage.read_funding_records().unwrap().len(), 2);
+    }
+
+    // clear_funding_channel removes only that channel's records and keeps the others in order. Clearing an unknown channel
+    // changes nothing. A cleared UTXO can be added again. clear_funding removes every channel.
+    #[test]
+    fn test_clear_funding_channel() {
+        let (mgr, storage) = make_manager();
+        let (a, b) = ("a", "b");
+
+        let a1 = utxo(MIN * 2);
+        let b1 = utxo(MIN * 3);
+        let a2 = utxo(MIN * 4);
+        let b2 = utxo(MIN * 6);
+        for (u, ch) in [(&a1, a), (&b1, b), (&a2, a), (&b2, b)] {
+            mgr.set_funding(u.clone(), ch).unwrap();
+        }
+        let txids = |storage: &CoordinatorStorage| -> Vec<Txid> {
+            storage
+                .read_funding_records()
+                .unwrap()
+                .iter()
+                .map(|r| r.utxo.txid)
+                .collect()
+        };
+
+        mgr.clear_funding_channel("never-created").unwrap();
+        assert_eq!(txids(&storage), vec![a1.txid, b1.txid, a2.txid, b2.txid]);
+
+        mgr.clear_funding_channel(a).unwrap();
+        assert_eq!(txids(&storage), vec![b1.txid, b2.txid]);
+        assert!(!mgr.has_funding(a).unwrap());
+        assert!(storage
+            .get_funding_record(&OutPoint::new(a1.txid, 0))
+            .unwrap()
+            .is_none());
+
+        // A cleared UTXO is no longer registered, so it can be added again (here to the other channel).
+        assert!(mgr.set_funding(a1.clone(), b).unwrap().is_none());
+        assert_eq!(txids(&storage), vec![b1.txid, b2.txid, a1.txid]);
+
+        mgr.clear_funding().unwrap();
+        assert!(txids(&storage).is_empty());
+        assert!(!mgr.has_funding(a).unwrap());
+        assert!(!mgr.has_funding(b).unwrap());
     }
 }
