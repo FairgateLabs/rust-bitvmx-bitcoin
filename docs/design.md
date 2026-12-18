@@ -22,15 +22,15 @@ Named guarantees that the tick pipeline preserves. They are referenced by name i
 
 A speedup or CPFP is saved `ToDispatch` in one tick and broadcast in the next. A crash between the two leaves a `ToDispatch` record that is simply retried. The result is that the system never has a transaction on-chain without a local record of it.
 
-### I2: at most one pre-built speedup is in flight
+### I2: at most one pre-built speedup per funding channel is in flight
 
-Only one speedup sits in `ToDispatch` at a time. Reorg edges may briefly leave two pre-dispatched speedups, which is safe because the network already accepted them.
+Each funding channel has at most one speedup in `ToDispatch` at a time. Reorg edges may briefly leave two pre-dispatched speedups in a channel, which is safe because the network already accepted them.
 
-While that single speedup is held (deferred by the parent gate because a covered parent vanished and is inside its fail-guard window, or itself guarded), no other speedup is built: no boost and no new CPFP for any parent. The stall lasts at most one guard window (`finality` blocks), after which the parent is back or settles `Failed` and the batch is rebuilt. It only happens when a broadcast parent vanishes and its resend finds an input consumed; normal dispatches are never held. The funding chain is linear, so building past the held speedup would spend a change output that may still be needed: if the reorg reverts, the held speedup goes out as built and no funding is lost.
+While that single speedup is held (deferred by the parent gate because a covered parent vanished and is inside its fail-guard window, or itself guarded), no other speedup of its channel is built: no boost and no new CPFP for any parent of that channel. Other channels go on. The stall lasts at most one guard window (`finality` blocks), after which the parent is back or settles `Failed` and the batch is rebuilt. It only happens when a broadcast parent vanishes and its resend finds an input consumed; normal dispatches are never held. Each channel's funding chain is linear, so building past the held speedup would spend a change output that may still be needed: if the reorg reverts, the held speedup goes out as built and no funding is lost.
 
 ### I3: the CPFP builder yields to an existing pre-built speedup
 
-`create_cpfp_batch` (step 6) does nothing if any speedup is already `ToDispatch`. A boost built in step 5 therefore prevents a duplicate CPFP in step 6 of the same tick.
+`create_cpfp_batch` (step 6) skips a funding channel if any speedup of that channel is already `ToDispatch`. A boost built in step 5 therefore prevents a duplicate CPFP on the same channel in step 6 of the same tick.
 
 ## Pipeline ordering
 
@@ -100,6 +100,8 @@ The fail guard is separate from this budget: it is block-paced, so a guarded tra
 | The funding walk skips `Failed` and `replaced_by` speedups. | The next boost must chain off the live tip, not a dead branch. |
 | Funding marks are released when a speedup is failed or replaced. | A released UTXO becomes spendable again for the next attempt. |
 | Funding is keyed by `OutPoint` (txid + vout), not txid. | Several UTXOs from one funding transaction coexist. |
+| A speedup spends only the funding of its parents' channel, and a batch never mixes channels. A channel with no usable funding waits with news instead of borrowing. | Each channel is its own funding chain, so the user decides which speedups share funding. |
+| A funding UTXO already registered, in any channel, is refused with `DuplicateFundingUtxo`. | One outpoint in two channels would be spent by two chains. |
 | `add_funding` UTXOs must be effectively final on-chain. | The funding chain assumes its base output is not reorgable in practice. |
 
 ## Cancel contract
@@ -142,8 +144,9 @@ The fail guard is separate from this budget: it is block-paced, so a guarded tra
 | `CoordinatedTx` | The coordinator's record for one transaction: its kind, state, and lifecycle metadata. |
 | Anchor input | The CPFP input that spends a parent output, tying the child to the parent. |
 | Funding input | The CPFP/RBF input that pays the extra fee, taken from the funding chain. |
-| Funding chain | The sequence of change outputs the funding flows through, from the operator UTXO onward. |
-| Speedup tip | The latest live speedup in the chain, the one a new boost builds on. |
+| Funding chain | The sequence of change outputs the funding flows through, from the operator UTXO onward. One per funding channel. |
+| Funding channel | A named, independent funding chain. `DEFAULT_FUNDING_CHANNEL` (`"default"`) unless another is given. |
+| Speedup tip | The latest live speedup in a channel's chain, the one a new boost on that channel builds on. |
 | Boost | A new speedup (CPFP or RBF) built because the current tip is stale. |
 | PSP (pending speedup parents) | The set of `NeedsSpeedup` parents still waiting for a CPFP to be built. |
 | Fail guard | `fail_guard_until`: the block height before which an input-consumed verdict is deferred. |
