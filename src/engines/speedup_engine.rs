@@ -234,7 +234,7 @@ impl SpeedupEngine {
 
             // Find the latest speedup with state InMempool and not already being replaced by an RBF.
             let last = match all_speedups.iter().rev().find(|tx| {
-                tx.state == TransactionState::InMempool && !tx.has_live_replacement(&all_speedups)
+                tx.state == TransactionState::InMempool && !tx.has_live_replacement(all_speedups)
             }) {
                 Some(t) => t,
                 None => return Ok(()),
@@ -268,7 +268,7 @@ impl SpeedupEngine {
 
             // Decide whether to boost via RBF or CPFP. A CPFP boost chains on the tip, so its package is every unconfirmed
             // tx in the chain plus itself; when that exceeds the limit, an RBF replaces the tip instead and adds nothing.
-            let chain_ancestors = self.chain_ancestors(&all_speedups)?;
+            let chain_ancestors = self.chain_ancestors(all_speedups)?;
             let use_rbf =
                 chain_ancestors.len() as u32 + 1 > self.settings.max_unconfirmed_ancestors;
             let parent_entries: Vec<(SpeedupData, usize)> = if use_rbf {
@@ -324,7 +324,7 @@ impl SpeedupEngine {
 
         let unconfirmed: Vec<CoordinatedTx> = all_speedups
             .iter()
-            .filter(|tx| is_live_in_mempool(tx, &all_speedups))
+            .filter(|tx| is_live_in_mempool(tx, all_speedups))
             .cloned()
             .collect();
         let (chain_diff_fee, _chain_vsize) =
