@@ -13,7 +13,8 @@ pub const MAX_LIMIT_UNCONFIRMED_PARENTS: u32 = 25;
 pub const DEFAULT_MAX_TX_WEIGHT: u64 = 400_000;
 pub const MAX_LIMIT_TX_WEIGHT: u64 = 400_000;
 
-// Minimum funding amount in sats to ensure sufficient funds for speedups
+// Minimum funding UTXO size in sats. The caller must set it high enough to pay at least one CPFP (one parent plus the CPFP) at the
+// highest fee rate they expect. A user UTXO that cannot pay is not combined with the next one, so its channel waits until fees drop.
 pub const DEFAULT_MIN_FUNDING_AMOUNT_SATS: u64 = 10_000;
 pub const MIN_LIMIT_FUNDING_AMOUNT_SATS: u64 = 10_000;
 

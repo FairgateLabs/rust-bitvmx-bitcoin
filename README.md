@@ -175,7 +175,7 @@ The main groups are:
 - `dispatcher`: maximum allowed transaction weight.
 - `fee`: minimum, maximum, and base fee multipliers used by `FeeManager`. The `max_feerate_sat_vb` ceiling bounds the speedup PACKAGE effective fee rate (parents + child together), not the child transaction alone.
 - `speedup`: maximum unconfirmed ancestors of a speedup package, resend spacing, and bump-fee percentage.
-- `funding`: minimum sat amount required for a funding UTXO.
+- `funding`: minimum sat amount required for a funding UTXO. Set it high enough to pay at least one CPFP (one parent plus the CPFP) at the highest fee rate you expect.
 - `storage`: how long settled txs are tracked before eviction.
 - `monitor`: `finality` (the `Finalized` depth and the fail-guard window), max confirmations to track, and indexer settings (forwarded to `bitvmx-transaction-monitor`).
 

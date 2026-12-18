@@ -188,7 +188,7 @@ Tuning lives in `BitcoinSettings`. Every field is optional and falls back to the
 | `speedup` | `max_unconfirmed_ancestors` | Maximum unconfirmed txs in a new speedup's package, counting the speedup itself. Bounds each CPFP batch; a boost switches to RBF when a CPFP boost would exceed it. Default 20, 5 below the node's limit of 25 as margin for untracked ancestors (see [speedup.md](speedup.md)). |
 | `speedup` | `min_blocks_before_resend_speedup` | Blocks a speedup tip must age before it is boosted. |
 | `speedup` | `bump_fee_percentage` | Fee escalation factor applied on each boost/RBF. |
-| `funding` | `min_funding_amount_sats` | Minimum accepted funding UTXO size. |
+| `funding` | `min_funding_amount_sats` | Minimum accepted funding UTXO size. Must cover at least one CPFP at the highest expected fee rate. This is the caller's responsibility. |
 | `storage` | `max_tracking_confirmations` | Blocks a settled record is kept before eviction. |
 | `monitor` | `finality` | Confirmations to reach `Finalized`. Also the fail-guard window. The lowest valid `confirmation_trigger`. |
 | `monitor` | `max_monitoring_confirmations` | The highest valid `confirmation_trigger`. Must be at least `finality`. |

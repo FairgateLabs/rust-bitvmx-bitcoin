@@ -96,7 +96,7 @@ The fail guard is separate from this budget: it is block-paced, so a guarded tra
 
 | Rule | Reason |
 |---|---|
-| A funding UTXO below `min_funding_amount_sats` is rejected with `InvalidFundingUtxo`. | Dust cannot pay a useful fee. |
+| A funding UTXO below `min_funding_amount_sats` is rejected with `InvalidFundingUtxo`. | A funding UTXO must pay at least one CPFP.|
 | The funding walk skips `Failed` and `replaced_by` speedups. | The next boost must chain off the live tip, not a dead branch. |
 | Funding marks are released when a speedup is failed or replaced. | A released UTXO becomes spendable again for the next attempt. |
 | Funding is keyed by `OutPoint` (txid + vout), not txid. | Several UTXOs from one funding transaction coexist. |

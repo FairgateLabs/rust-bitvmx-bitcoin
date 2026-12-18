@@ -38,7 +38,7 @@ Rules that keep the chain pointing at reality:
 
 - The funding lookup walks from the live chain tip and skips speedups that are `Failed` or already replaced (`replaced_by` set), so the next boost chains off the actual live tip.
 - When a speedup finalizes, its change output replaces the base funding entry, so the chain advances to the finalized output.
-- When a funding UTXO is too small for the next fee, the coordinator advances the funding queue, and emits `InsufficientFunds` once the queue is empty.
+- When the funding cannot pay the next fee and it is the change of a speedup, the coordinator adds the channel's next user funding UTXO as a second input (`combine`). Otherwise, or with no UTXO left to add, it releases the funding and emits `InsufficientFunds { channel, .. }`; the parent stays pending and is retried on the next tick. A user UTXO that cannot pay is never combined, so it blocks its channel until fees drop: `min_funding_amount_sats` must cover at least one CPFP.
 
 ## Funding channels
 
