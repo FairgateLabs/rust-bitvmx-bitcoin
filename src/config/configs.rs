@@ -111,6 +111,7 @@ impl Default for FeeSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct SpeedupSettings {
+    // TODO: Make it count the full cluster and rename.
     pub max_unconfirmed_ancestors: u32, // Maximum unconfirmed txs in a new speedup's package, counting the speedup itself
     pub min_blocks_before_resend_speedup: u32,
     pub bump_fee_percentage: f64,

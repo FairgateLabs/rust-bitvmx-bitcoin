@@ -66,19 +66,19 @@ The queue is persisted as an ordered list of `OutPoint`s (txid + vout), each res
 - A `spent` flag reserves a record for an in-flight build; it is reset on build failure so the next tick can reuse it.
 - When a speedup finalizes, `replace_funding_on_finalize` silently removes the funding inputs it consumed and inserts its change, in the speedup's channel. These queue mutations emit no news: `TransactionEvicted` is reserved for settled `CoordinatedTx` records removed after `max_tracking_confirmations`, not funding UTXOs.
 
-## The mempool ancestor limit
+## The mempool cluster limit
 
-Bitcoin Core rejects a transaction whose unconfirmed ancestors, counting the transaction itself, exceed 25 (`-limitancestorcount`). A new speedup chains on the live tip of its channel, so its package is:
+Bitcoin Core groups unconfirmed transactions that are linked to each other (a transaction, the ones it spends from, the ones that spend from it, and so on) into a cluster, and limits each cluster to 64 transactions. A transaction that would make its cluster exceed that is rejected. Older nodes, still present on the network, apply a stricter limit of 25 unconfirmed transactions, so the coordinator keeps 25 as its cap. A new speedup chains on the live tip of its channel, so its package is:
 
 - the chain ancestors: every live (`InMempool`, not replaced) speedup of that channel plus every coordinator-tracked `InMempool` transaction they spend from, directly or through other such transactions;
 - for a first CPFP, each unconfirmed parent it covers and that parent's own unconfirmed ancestors not already counted (a confirmed parent adds nothing);
 - the speedup itself.
 
-`max_unconfirmed_ancestors` bounds that package. The default is 20, the maximum 25 (the node's limit) and the minimum 2, because the smallest CPFP package is one unconfirmed parent plus the CPFP. Ancestors the coordinator does not track are not counted, and neither are the speedups of other channels: each channel's limit and CPFP-or-RBF choice are its own.
+`max_unconfirmed_ancestors` bounds that package. The default is 20, the maximum 25 (the limit of older nodes) and the minimum 2, because the smallest CPFP package is one unconfirmed parent plus the CPFP. Ancestors the coordinator does not track are not counted, and neither are the speedups of other channels: each channel's limit and CPFP-or-RBF choice are its own.
 
 ## CPFP versus RBF
 
-Each boost is either a new CPFP or an RBF. The choice depends on whether a CPFP boost on the tip still fits the ancestor limit:
+Each boost is either a new CPFP or an RBF. The choice depends on whether a CPFP boost on the tip still fits `max_unconfirmed_ancestors`:
 
 ```mermaid
 flowchart TD
