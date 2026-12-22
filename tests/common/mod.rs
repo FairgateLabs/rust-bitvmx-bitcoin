@@ -11,7 +11,7 @@ use bitcoin_coordinator::{
     coordinator::BitcoinCoordinator,
     core::storage::CoordinatorStorage,
     errors::BitcoinCoordinatorError,
-    types::{AckNews, News},
+    types::{AckNews, CoordinatorNews, News},
 };
 use bitvmx_bitcoin_rpc::bitcoin_client::{BitcoinClient, BitcoinClientApi};
 use key_manager::key_type::BitcoinKeyType;
@@ -623,6 +623,34 @@ pub fn create_coordinator_parent_tx_with_fee(
 
     let speedup_data = SpeedupData::new(Utxo::new(tx.compute_txid(), 0, output_sats, &out_pub_key));
     Ok((tx, speedup_data))
+}
+
+/// The speedups of funding channel `channel`, in creation order.
+pub fn speedups_of(storage: &CoordinatorStorage, channel: &str) -> Vec<CoordinatedTx> {
+    storage
+        .get_speedups_ordered()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.funding_channel() == Some(channel))
+        .collect()
+}
+
+/// The outpoint of the first funding input of speedup `s`.
+pub fn first_funding(s: &CoordinatedTx) -> OutPoint {
+    let fi = &s.speedup_kind().unwrap().context().funding_inputs[0];
+    OutPoint::new(fi.txid, fi.vout)
+}
+
+/// The outpoint of `u`.
+pub fn outpoint(u: &Utxo) -> OutPoint {
+    OutPoint::new(u.txid, u.vout)
+}
+
+/// The `FundingNotAvailable` news of funding channel `channel`.
+pub fn funding_not_available(channel: &str) -> CoordinatorNews {
+    CoordinatorNews::FundingNotAvailable {
+        channel: channel.to_string(),
+    }
 }
 
 // =============================================================================

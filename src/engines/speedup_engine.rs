@@ -128,9 +128,9 @@ impl SpeedupEngine {
     }
 
     /// Step 4 of `tick`: broadcast `ToDispatch` speedups built in a prior tick (or re-queued this tick).
-    /// Returns `true` when a dispatched boost (a speedup produced by `boost_if_stale`, not a first CPFP)
-    /// settled `Failed` this call, so `boost_if_stale` can skip building another boost in the same tick.
-    pub fn dispatch_pending_speedups(&self) -> Result<bool, BitcoinCoordinatorError> {
+    /// Returns the funding channels where a dispatched boost (a speedup produced by `boost_if_stale`, not a first CPFP)
+    /// settled `Failed` this call, so `boost_if_stale` can skip building another boost on those channels in the same tick.
+    pub fn dispatch_pending_speedups(&self) -> Result<Vec<String>, BitcoinCoordinatorError> {
         let current_height = self.ctx.monitor.get_indexed_height()?;
         let all_speedups = self.ctx.storage.get_speedups_ordered()?;
 
@@ -139,19 +139,19 @@ impl SpeedupEngine {
             .filter(|tx| tx.state == TransactionState::ToDispatch)
             .collect();
         if pending.is_empty() {
-            return Ok(false);
+            return Ok(vec![]);
         }
 
         let dispatchable = self.ctx.apply_retry_rate_limit(pending);
         if dispatchable.is_empty() {
-            return Ok(false);
+            return Ok(vec![]);
         }
 
-        // Track which dispatched txs are boosts, so we can report a boost that ends up Failed.
-        let boost_txids: Vec<Txid> = dispatchable
+        // Track which dispatched txs are boosts, and their channel, so we can report a boost that ends up Failed.
+        let boosts: Vec<(Txid, String)> = dispatchable
             .iter()
             .filter(|t| t.speedup_kind().map(|k| k.is_boost()).unwrap_or(false))
-            .map(|t| t.txid)
+            .map(|t| (t.txid, t.funding_channel().unwrap_or_default().to_string()))
             .collect();
 
         let results = self
@@ -172,33 +172,49 @@ impl SpeedupEngine {
         }
 
         // We only report a boost that actually settled `Failed`.
-        for id in &boost_txids {
+        let mut failed_channels: Vec<String> = Vec::new();
+        for (id, channel) in boosts {
             if self
                 .ctx
                 .storage
-                .get_tx_by_id(*id)?
+                .get_tx_by_id(id)?
                 .is_some_and(|t| t.state == TransactionState::Failed)
+                && !failed_channels.contains(&channel)
             {
-                return Ok(true);
+                failed_channels.push(channel);
             }
         }
-        Ok(false)
+        Ok(failed_channels)
     }
 
-    /// Step 5 of `tick`: if the latest live speedup is stale, build a boost (new CPFP when its package fits
-    /// `max_unconfirmed_ancestors`, otherwise RBF) and save it as `ToDispatch`. Short-circuits if any speedup is already
-    /// `ToDispatch` or if the live tip is already at cap.
-    pub fn boost_if_stale(&self, skip_boost: bool) -> Result<(), BitcoinCoordinatorError> {
-        // A boost just settled Failed this tick: do not build another boost now. Re-boosting a dead tip
-        // is pointless (nothing on-chain changed) and would re-mask the tx it replaced, so the review
-        // loop never gets to re-queue and rebuild it next tick.
-        if skip_boost {
-            return Ok(());
-        }
-
+    /// Step 5 of `tick`: for each funding channel, if its latest live speedup is stale, build a boost (new CPFP when its
+    /// package fits `max_unconfirmed_ancestors`, otherwise RBF) and save it as `ToDispatch`. Each channel is its own chain,
+    /// so each is checked on its own: a channel short-circuits if one of its speedups is already `ToDispatch` or if its live
+    /// tip is already at cap, and other channels still run.
+    ///
+    /// `skip_channels` are the channels where a boost just settled Failed this tick: no boost is built on them now.
+    /// Re-boosting a dead tip is pointless (nothing on-chain changed) and would re-mask the tx it replaced, so the review
+    /// loop never gets to re-queue and rebuild it next tick.
+    pub fn boost_if_stale(&self, skip_channels: &[String]) -> Result<(), BitcoinCoordinatorError> {
         let current_height = self.ctx.monitor.get_indexed_height()?;
         let all_speedups = self.ctx.storage.get_speedups_ordered()?;
+        for channel in channels_in_order(&all_speedups) {
+            if skip_channels.contains(&channel) {
+                continue;
+            }
+            let channel_speedups = of_channel(&all_speedups, &channel);
+            self.boost_channel_if_stale(&channel, &channel_speedups, current_height)?;
+        }
+        Ok(())
+    }
 
+    /// `boost_if_stale` for one channel. `all_speedups` holds only the speedups of `channel`.
+    fn boost_channel_if_stale(
+        &self,
+        channel: &str,
+        all_speedups: &[CoordinatedTx],
+        current_height: BlockHeight,
+    ) -> Result<(), BitcoinCoordinatorError> {
         let (
             last_txid,
             last_rate,
@@ -218,7 +234,7 @@ impl SpeedupEngine {
 
             // Find the latest speedup with state InMempool and not already being replaced by an RBF.
             let last = match all_speedups.iter().rev().find(|tx| {
-                tx.state == TransactionState::InMempool && !tx.has_live_replacement(&all_speedups)
+                tx.state == TransactionState::InMempool && !tx.has_live_replacement(all_speedups)
             }) {
                 Some(t) => t,
                 None => return Ok(()),
@@ -252,7 +268,7 @@ impl SpeedupEngine {
 
             // Decide whether to boost via RBF or CPFP. A CPFP boost chains on the tip, so its package is every unconfirmed
             // tx in the chain plus itself; when that exceeds the limit, an RBF replaces the tip instead and adds nothing.
-            let chain_ancestors = self.chain_ancestors(&all_speedups)?;
+            let chain_ancestors = self.chain_ancestors(all_speedups)?;
             let use_rbf =
                 chain_ancestors.len() as u32 + 1 > self.settings.max_unconfirmed_ancestors;
             let parent_entries: Vec<(SpeedupData, usize)> = if use_rbf {
@@ -308,7 +324,7 @@ impl SpeedupEngine {
 
         let unconfirmed: Vec<CoordinatedTx> = all_speedups
             .iter()
-            .filter(|tx| is_live_in_mempool(tx, &all_speedups))
+            .filter(|tx| is_live_in_mempool(tx, all_speedups))
             .cloned()
             .collect();
         let (chain_diff_fee, _chain_vsize) =
@@ -326,6 +342,7 @@ impl SpeedupEngine {
             next_bump,
             fee_rate,
             chain_diff_fee,
+            channel,
         ) {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(()),
@@ -336,7 +353,8 @@ impl SpeedupEngine {
         };
 
         // Build succeeded: persist the boost as `ToDispatch` and register with the monitor.
-        let context = Self::make_speedup_context(&build_funding_inputs, next_bump, &parent_entries);
+        let context =
+            Self::make_speedup_context(&build_funding_inputs, next_bump, &parent_entries, channel);
         let new_txid = new_tx.compute_txid();
         // Parents this boost credits (empty for a CPFP-of-CPFP boost, inherited protocol parents for RBF).
         let parent_vbytes: usize = parent_entries.iter().map(|(_, vs)| *vs).sum();
@@ -387,17 +405,36 @@ impl SpeedupEngine {
         Ok(())
     }
 
-    /// Step 6 of `tick`: build one CPFP covering the next PendingSpeedupParents
-    /// batch and save it as `ToDispatch`. Short-circuits when a `ToDispatch`
-    /// speedup already exists or when the package has no room for a parent
-    /// under `max_unconfirmed_ancestors`.
+    /// Step 6 of `tick`: for each funding channel with pending parents, build one CPFP covering the next batch of that
+    /// channel's PendingSpeedupParents and save it as `ToDispatch`. A batch never mixes channels. Channels run in the order
+    /// their first parent appears in PendingSpeedupParents, and each one on its own: a channel short-circuits when one of
+    /// its speedups is already `ToDispatch`, when its package has no room for a parent under `max_unconfirmed_ancestors`,
+    /// or when it has no funding, and the other channels still run.
     pub fn create_cpfp_batch(&self) -> Result<(), BitcoinCoordinatorError> {
         let parents = self.ctx.storage.get_pending_speedup_parents()?;
         if parents.is_empty() {
             return Ok(());
         }
-
         let all_speedups = self.ctx.storage.get_speedups_ordered()?;
+        // The network fee rate is fetched once, by the first channel that gets to build, and shared by the rest.
+        let mut fee_rate: Option<u64> = None;
+        for channel in channels_in_order(&parents) {
+            let channel_parents = of_channel(&parents, &channel);
+            let channel_speedups = of_channel(&all_speedups, &channel);
+            self.create_channel_cpfp(&channel, &channel_parents, &channel_speedups, &mut fee_rate)?;
+        }
+        Ok(())
+    }
+
+    /// `create_cpfp_batch` for one channel. `parents` and `all_speedups` hold only the pending parents and the speedups
+    /// of `channel`. `fee_rate` caches the network fee rate across channels within the tick.
+    fn create_channel_cpfp(
+        &self,
+        channel: &str,
+        parents: &[CoordinatedTx],
+        all_speedups: &[CoordinatedTx],
+        fee_rate: &mut Option<u64>,
+    ) -> Result<(), BitcoinCoordinatorError> {
         if all_speedups
             .iter()
             .any(|tx| tx.state == TransactionState::ToDispatch)
@@ -407,25 +444,32 @@ impl SpeedupEngine {
 
         let unconfirmed: Vec<CoordinatedTx> = all_speedups
             .iter()
-            .filter(|tx| is_live_in_mempool(tx, &all_speedups))
+            .filter(|tx| is_live_in_mempool(tx, all_speedups))
             .cloned()
             .collect();
-        // The new CPFP chains on the live tip, so its package starts with every unconfirmed tx in the chain. If not even
-        // the CPFP itself fits, wait: the parents stay in PendingSpeedupParents until blocks confirm part of the chain.
-        let mut chain_ancestors = self.chain_ancestors(&all_speedups)?;
+        // The new CPFP chains on the channel's live tip, so its package starts with every unconfirmed tx in that chain. If
+        // not even the CPFP itself fits, wait: the parents stay in PendingSpeedupParents until blocks confirm part of it.
+        let mut chain_ancestors = self.chain_ancestors(all_speedups)?;
         let limit = self.settings.max_unconfirmed_ancestors as usize;
         if chain_ancestors.len() + 1 > limit {
             return Ok(());
         }
 
-        // Fetch the current fee rate and calculate the chain fee difference for the new CPFP.
-        let (fee_rate, fee_news) = self
-            .ctx
-            .fee_manager
-            .get_network_fee_rate(&self.ctx.monitor)?;
-        if let Some(news) = fee_news {
-            self.ctx.storage.add_news(news)?;
-        }
+        // Fetch the current fee rate (once per tick) and calculate the chain fee difference for the new CPFP.
+        let fee_rate = match *fee_rate {
+            Some(rate) => rate,
+            None => {
+                let (rate, fee_news) = self
+                    .ctx
+                    .fee_manager
+                    .get_network_fee_rate(&self.ctx.monitor)?;
+                if let Some(news) = fee_news {
+                    self.ctx.storage.add_news(news)?;
+                }
+                *fee_rate = Some(rate);
+                rate
+            }
+        };
         let (chain_diff_fee, _chain_vsize) =
             self.ctx.fee_manager.chain_fee_diff(fee_rate, &unconfirmed);
         let bump_fee = self.ctx.fee_manager.base_fee_multiplier();
@@ -434,10 +478,14 @@ impl SpeedupEngine {
         // ones further back wait for their turn at the front.
         let candidates: Vec<CoordinatedTx> = match parents.first() {
             Some(first) if first.is_isolated() => vec![first.clone()],
-            _ => parents.iter().filter(|p| !p.is_isolated()).cloned().collect(),
+            _ => parents
+                .iter()
+                .filter(|p| !p.is_isolated())
+                .cloned()
+                .collect(),
         };
 
-        // Take only the first batch: one CPFP per tick.
+        // Take only the first batch: one CPFP per channel per tick.
         let mut batches = self.ctx.dispatcher.batch_by_weight(&candidates, 1);
         let weight_batch = match batches.pop() {
             Some(b) => b,
@@ -491,6 +539,7 @@ impl SpeedupEngine {
             bump_fee,
             fee_rate,
             chain_diff_fee,
+            channel,
         ) {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(()),
@@ -508,7 +557,8 @@ impl SpeedupEngine {
                 .storage
                 .remove_pending_speedup_parent(*parent_txid)?;
         }
-        let context = Self::make_speedup_context(&build_funding_inputs, bump_fee, &parent_entries);
+        let context =
+            Self::make_speedup_context(&build_funding_inputs, bump_fee, &parent_entries, channel);
         // The protocol parents this CPFP speeds up; their vsize sets the package rate denominator.
         let parent_vbytes: usize = parent_entries.iter().map(|(_, vs)| *vs).sum();
         let fee_info =
@@ -543,6 +593,8 @@ impl SpeedupEngine {
     /// - `rbf_initial_inputs == None` → CPFP path. Calls `get_funding` to acquire the primary.
     /// - `rbf_initial_inputs == Some` → RBF path. Reuses the predecessor's funding inputs. On failure,
     ///   only the funding added by this call (if any) is released; the inherited inputs stay marked.
+    ///
+    /// Any funding it takes (the primary, or a combine partner) comes from `channel` only.
     fn build_speedup(
         &self,
         parent_entries: &[(SpeedupData, usize)],
@@ -550,6 +602,7 @@ impl SpeedupEngine {
         bump_fee: f64,
         fee_rate: u64,
         chain_diff_fee: u64,
+        channel: &str,
     ) -> Result<Option<SpeedupBuildResult>, BitcoinCoordinatorError> {
         let speedups_data: Vec<SpeedupData> =
             parent_entries.iter().map(|(d, _)| d.clone()).collect();
@@ -570,14 +623,17 @@ impl SpeedupEngine {
                 (inputs, inherited, primary_speedup)
             } else {
                 let all_speedups = self.ctx.storage.get_speedups_ordered()?;
-                let (first_utxo, is_speedup) =
-                    match self.ctx.funding_manager.get_funding(&all_speedups)? {
-                        Some(t) => t,
-                        None => {
-                            self.emit_funding_not_available()?;
-                            return Ok(None);
-                        }
-                    };
+                let (first_utxo, is_speedup) = match self
+                    .ctx
+                    .funding_manager
+                    .get_funding(&all_speedups, channel)?
+                {
+                    Some(t) => t,
+                    None => {
+                        self.emit_funding_not_available(channel)?;
+                        return Ok(None);
+                    }
+                };
                 (vec![first_utxo], 0, is_speedup)
             };
 
@@ -609,7 +665,7 @@ impl SpeedupEngine {
             if total_available.saturating_sub(fee) < MAX_DUST_LIMIT {
                 // Combine: only possible with a single, Speedup-derived as primary.
                 if funding_inputs.len() == 1 && primary_is_speedup {
-                    if let Some(extra) = self.ctx.funding_manager.get_combine_funding()? {
+                    if let Some(extra) = self.ctx.funding_manager.get_combine_funding(channel)? {
                         funding_inputs.push(extra);
                         child_vsize = 0;
                         continue;
@@ -619,7 +675,7 @@ impl SpeedupEngine {
                 self.ctx
                     .funding_manager
                     .release_marks(&funding_inputs[inherited_count..])?; // Do not release inherited RBF inputs.
-                self.emit_insufficient_funds(total_available, fee + MAX_DUST_LIMIT)?;
+                self.emit_insufficient_funds(channel, total_available, fee + MAX_DUST_LIMIT)?;
                 return Ok(None);
             }
 
@@ -750,22 +806,26 @@ impl SpeedupEngine {
 
     fn emit_insufficient_funds(
         &self,
+        channel: &str,
         available: u64,
         required: u64,
     ) -> Result<(), BitcoinCoordinatorError> {
         self.ctx
             .storage
             .add_news(CoordinatorNews::InsufficientFunds {
+                channel: channel.to_string(),
                 available,
                 required,
             })?;
         Ok(())
     }
 
-    fn emit_funding_not_available(&self) -> Result<(), BitcoinCoordinatorError> {
+    fn emit_funding_not_available(&self, channel: &str) -> Result<(), BitcoinCoordinatorError> {
         self.ctx
             .storage
-            .add_news(CoordinatorNews::FundingNotAvailable)?;
+            .add_news(CoordinatorNews::FundingNotAvailable {
+                channel: channel.to_string(),
+            })?;
         Ok(())
     }
 
@@ -773,6 +833,7 @@ impl SpeedupEngine {
         funding_inputs: &[Utxo],
         bump_fee: f64,
         parent_entries: &[(SpeedupData, usize)],
+        channel: &str,
     ) -> SpeedupContext {
         SpeedupContext {
             funding_inputs: funding_inputs.to_vec(),
@@ -783,6 +844,7 @@ impl SpeedupEngine {
                 .map(|(sd, vs)| (sd.clone(), amount_from_speedup_data(sd), *vs))
                 .collect(),
             spent: false,
+            channel: channel.to_string(),
         }
     }
 
@@ -877,6 +939,25 @@ impl SpeedupEngine {
 /// not live if it has been or is being replaced by an RBF, see `CoordinatedTx::has_live_replacement`.
 fn is_live_in_mempool(tx: &CoordinatedTx, all_speedups: &[CoordinatedTx]) -> bool {
     tx.state == TransactionState::InMempool && !tx.has_live_replacement(all_speedups)
+}
+
+/// The distinct funding channels of `txs`, in order of first appearance. Normal txs have no channel and are skipped.
+fn channels_in_order(txs: &[CoordinatedTx]) -> Vec<String> {
+    let mut channels: Vec<String> = Vec::new();
+    for channel in txs.iter().filter_map(|t| t.funding_channel()) {
+        if !channels.iter().any(|c| c == channel) {
+            channels.push(channel.to_string());
+        }
+    }
+    channels
+}
+
+/// The txs of `txs` that belong to funding channel `channel`, in their original order.
+fn of_channel(txs: &[CoordinatedTx], channel: &str) -> Vec<CoordinatedTx> {
+    txs.iter()
+        .filter(|t| t.funding_channel() == Some(channel))
+        .cloned()
+        .collect()
 }
 
 fn amount_from_speedup_data(data: &SpeedupData) -> u64 {

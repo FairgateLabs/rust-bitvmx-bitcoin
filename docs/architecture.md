@@ -36,7 +36,7 @@ flowchart TD
 | `Monitor` (external) | Indexes blocks and mempool, answers per-transaction status. From `bitvmx-transaction-monitor`. |
 | `Dispatcher` | Structural pre-checks, parent gating, and the actual RPC broadcast. |
 | `FeeManager` | Network fee rate and speedup fee math. |
-| `FundingManager` | Tracks the spendable funding UTXO chain. |
+| `FundingManager` | Tracks the spendable funding UTXO chain of each funding channel. |
 | `CoordinatorStorage` | Persists `CoordinatedTx` records and news through `storage-backend`. |
 
 ## The unit of work: `CoordinatedTx`
@@ -46,10 +46,10 @@ Every transaction the coordinator knows about is a `CoordinatedTx`. Its `kind` d
 | `TxKind` | Meaning | Owned by |
 |---|---|---|
 | `Normal` | Plain transaction, no speedup support. | `TransactionEngine` |
-| `NeedsSpeedup { data, isolated }` | Parent that wants a CPFP. Carries signing/UTXO metadata until the CPFP is built. `isolated` is set after a failed multi-parent CPFP, so it gets a CPFP of its own (see [speedup.md](speedup.md)). | `TransactionEngine` |
+| `NeedsSpeedup { data, isolated, channel }` | Parent that wants a CPFP. Carries signing/UTXO metadata until the CPFP is built. `isolated` is set after a failed multi-parent CPFP, so it gets a CPFP of its own. `channel` is the funding channel that pays its speedups (see [speedup.md](speedup.md)). | `TransactionEngine` |
 | `Speedup(CPFP \| RBF)` | A speedup the coordinator built. | `SpeedupEngine` |
 
-Funding UTXOs are not `CoordinatedTx` records. They live in a separate funding queue keyed by their `OutPoint` (txid + vout), so several UTXOs from the same funding transaction coexist. See [speedup.md](speedup.md) for the queue model.
+Funding UTXOs are not `CoordinatedTx` records. They live in a separate funding queue keyed by their `OutPoint` (txid + vout), so several UTXOs from the same funding transaction coexist. Each record belongs to one funding channel, and each channel is an independent funding chain. See [speedup.md](speedup.md) for the queue and channel model.
 
 ## Transaction lifecycle
 
@@ -113,8 +113,8 @@ flowchart LR
 | 2 | `review_speedups` | Same review for speedups. Re-queues evicted speedups, settles replaced RBF chains. | No |
 | 3 | `dispatch_pending` | Broadcasts `ToDispatch` non-speedups whose `target_block_height` is reached. | Yes |
 | 4 | `dispatch_pending_speedups` | Broadcasts `ToDispatch` speedups built in a prior tick or re-queued in step 2. | Yes |
-| 5 | `boost_if_stale` | If the live speedup tip is stale, builds one boost (CPFP or RBF) and saves it `ToDispatch`. | No (saves only) |
-| 6 | `create_cpfp_batch` | Builds one CPFP covering pending `NeedsSpeedup` parents and saves it `ToDispatch`. | No (saves only) |
+| 5 | `boost_if_stale` | Per funding channel: if the channel's live speedup tip is stale, builds one boost (CPFP or RBF) on it and saves it `ToDispatch`. A channel whose boost settled `Failed` in step 4 is skipped this tick. | No (saves only) |
+| 6 | `create_cpfp_batch` | Per funding channel: builds one CPFP covering that channel's pending `NeedsSpeedup` parents and saves it `ToDispatch`. A batch never mixes channels. | No (saves only) |
 
 Steps 3 and 4 are ordered parent-before-child: a re-dispatched parent is sent before its CPFP, and the CPFP follows on the next tick, once the mempool snapshot shows the parent. Steps 5 and 6 only build and save; the broadcast happens on the next tick.
 
@@ -165,9 +165,10 @@ Every meaningful event is published as news. The application pulls news with `ge
 | `SpeedupFailed` | A `NeedsSpeedup` parent cannot be sped up: its own CPFP failed to build or was rejected. It stays dispatched without acceleration. |
 | `TransactionEvicted` | A settled record was removed after `max_tracking_confirmations`. |
 | `MaxFeeRateReached` | A speedup's package rate hit the `max_feerate_sat_vb` cap; no further boosts. |
-| `InvalidFundingUtxo` | `add_funding` got a UTXO below `min_funding_amount_sats`. |
-| `FundingNotAvailable` | A speedup was needed but no funding UTXO is available. |
-| `InsufficientFunds` | The funding UTXO cannot cover the next speedup fee. |
+| `InvalidFundingUtxo` | `add_funding` / `add_funding_to_channel` got a UTXO below `min_funding_amount_sats`. |
+| `DuplicateFundingUtxo` | `add_funding` / `add_funding_to_channel` got a UTXO already registered, in any channel. Carries the channel it belongs to. |
+| `FundingNotAvailable` | A speedup was needed but its funding channel has no available funding UTXO. Carries the channel. |
+| `InsufficientFunds` | The funding of a channel cannot cover the next speedup fee. Carries the channel. |
 | `InvalidCancel` | A `cancel` request was refused (see the cancel rule in design.md). |
 | `InvalidStateTransition` | A settle attempted an illegal state move (defensive). |
 | `TxNotFound` / `EstimateFeerateTooHigh` | Lookup and fee-estimate edge reports. |
@@ -187,7 +188,7 @@ Tuning lives in `BitcoinSettings`. Every field is optional and falls back to the
 | `speedup` | `max_unconfirmed_ancestors` | Maximum unconfirmed txs in a new speedup's package, counting the speedup itself. Bounds each CPFP batch; a boost switches to RBF when a CPFP boost would exceed it. Default 20, 5 below the node's limit of 25 as margin for untracked ancestors (see [speedup.md](speedup.md)). |
 | `speedup` | `min_blocks_before_resend_speedup` | Blocks a speedup tip must age before it is boosted. |
 | `speedup` | `bump_fee_percentage` | Fee escalation factor applied on each boost/RBF. |
-| `funding` | `min_funding_amount_sats` | Minimum accepted funding UTXO size. |
+| `funding` | `min_funding_amount_sats` | Minimum accepted funding UTXO size. Must cover at least one CPFP at the highest expected fee rate. This is the caller's responsibility. |
 | `storage` | `max_tracking_confirmations` | Blocks a settled record is kept before eviction. |
 | `monitor` | `finality` | Confirmations to reach `Finalized`. Also the fail-guard window. The lowest valid `confirmation_trigger`. |
 | `monitor` | `max_monitoring_confirmations` | The highest valid `confirmation_trigger`. Must be at least `finality`. |
