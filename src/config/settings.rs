@@ -4,8 +4,9 @@
 pub const CPFP_TRANSACTION_CONTEXT: &str = "CPFP_TRANSACTION";
 pub const RBF_TRANSACTION_CONTEXT: &str = "RBF_TRANSACTION";
 
-// Bitcoin Core rejects a transaction whose unconfirmed ancestors, counting the transaction itself, exceed 25. The default
-// stays 5 below that as margin for unconfirmed ancestors the coordinator does not track, which it cannot count.
+// Bitcoin Core limits each cluster of linked unconfirmed transactions to 64. Older nodes, still present on the network,
+// reject a transaction with more than 25 unconfirmed ancestors, counting itself, so the cap is 25. The default stays 5
+// below it as margin for unconfirmed transactions the coordinator does not track, which it cannot count.
 pub const DEFAULT_MAX_UNCONFIRMED_ANCESTORS: u32 = 20;
 pub const MAX_LIMIT_UNCONFIRMED_PARENTS: u32 = 25;
 
